@@ -1,0 +1,32 @@
+<resources>
+    <string name="app_name">VortexTV</string>
+    <string name="nav_home">Inicio</string>
+    <string name="nav_live">Canales</string>
+    <string name="nav_epg">Guía EPG</string>
+    <string name="nav_favorites">Favoritos</string>
+    <string name="nav_playlists">Listas M3U</string>
+    <string name="nav_history">Historial</string>
+    <string name="nav_search">Buscar</string>
+    <string name="hero_badge">TRANSMISIÓN IPTV</string>
+    <string name="hero_title_empty">Tu centro de televisión en vivo</string>
+    <string name="hero_subtitle_empty">Importa tus listas M3U o M3U8 desde una URL o archivo local con soporte HLS y guía EPG.</string>
+    <string name="action_import_playlist">Importar lista M3U</string>
+    <string name="action_play_now">Reproducir</string>
+    <string name="action_retry">Reintentar</string>
+    <string name="action_save">Guardar</string>
+    <string name="action_cancel">Cancelar</string>
+    <string name="action_delete">Eliminar</string>
+    <string name="action_edit">Editar</string>
+    <string name="action_refresh">Actualizar</string>
+    <string name="action_clear_history">Limpiar historial</string>
+    <string name="live_badge">EN VIVO</string>
+    <string name="cd_open_drawer">Abrir menú lateral</string>
+    <string name="cd_close_drawer">Cerrar menú lateral</string>
+    <string name="cd_favorite">Alternar favorito</string>
+    <string name="cd_play_pause">Reproducir o pausar</string>
+    <string name="cd_fullscreen">Alternar pantalla completa</string>
+    <string name="cd_volume">Control de volumen</string>
+    <string name="cd_channel_logo">Logo del canal</string>
+    <string name="cd_search_clear">Limpiar búsqueda</string>
+    <string name="cd_back">Volver</string>
+</resources>

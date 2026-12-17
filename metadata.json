@@ -1,0 +1,6 @@
+{
+  "name": "VortexTV",
+  "description": "Reproductor IPTV profesional con soporte para listas M3U y M3U8, guía EPG, categorías automáticas y reproductor HLS integrado.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
