@@ -19,15 +19,20 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.example.data.repository.PlayableStream
+import com.example.model.AddonEpisode
 import com.example.model.AddonSubtitleTrack
 import com.example.model.Channel
 import com.example.model.EpgProgram
+import com.example.model.StreamCategory
+import com.example.model.VodSourceOption
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,10 +67,19 @@ data class PlayerUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val isLiveStream: Boolean = true,
+    val isVodContent: Boolean = false,
+    val mediaOverview: String = "",
+    val seasonEpisodeLabel: String = "",
+    val sourceLabel: String = "",
+    val activeStreamUrl: String = "",
+    val vodSources: List<VodSourceOption> = emptyList(),
+    val episodes: List<AddonEpisode> = emptyList(),
+    val activeEpisodeId: String? = null,
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val volume: Float = 1f,
     val isMuted: Boolean = false,
+    val playbackSpeed: Float = 1.0f,
     val resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
@@ -85,9 +99,10 @@ class VortexPlayerController(
     private val scope: CoroutineScope
 ) {
     private val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -97,6 +112,8 @@ class VortexPlayerController(
 
     private var lastStream: PlayableStream? = null
     private var progressJob: Job? = null
+    private var retriedWithoutExternalSubs = false
+    private var retriedForcedHls = false
 
     private val trackSelector by lazy {
         DefaultTrackSelector(context).apply {
@@ -104,7 +121,8 @@ class VortexPlayerController(
                 buildUponParameters()
                     .setAllowVideoMixedMimeTypeAdaptiveness(true)
                     .setAllowAudioMixedMimeTypeAdaptiveness(true)
-                    .setTunnelingEnabled(true)
+                    .setAllowAudioMixedDecoderSupportAdaptiveness(true)
+                    .setAllowVideoMixedDecoderSupportAdaptiveness(true)
                     .setPreferredAudioLanguages("es", "spa", "en", "eng")
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             )
@@ -113,11 +131,15 @@ class VortexPlayerController(
 
     val exoPlayer: ExoPlayer by lazy {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(12_000, 45_000, 1_000, 2_500)
+            .setBufferDurationsMs(15_000, 50_000, 1_200, 2_500)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        ExoPlayer.Builder(context)
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setEnableDecoderFallback(true)
+
+        ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setAudioAttributes(
@@ -138,11 +160,17 @@ class VortexPlayerController(
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             val buffering = playbackState == Player.STATE_BUFFERING
+            val duration = exoPlayer.duration.coerceAtLeast(0L)
+            val isLive = if (_uiState.value.isVodContent && duration > 0L) {
+                false
+            } else {
+                exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET
+            }
             _uiState.update { state ->
                 state.copy(
                     isBuffering = buffering,
-                    isLiveStream = exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET,
-                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    isLiveStream = isLive,
+                    durationMs = duration
                 )
             }
         }
@@ -167,19 +195,44 @@ class VortexPlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val stream = lastStream
+            // Auto-recover if an external subtitle URL failed and killed MergingMediaSource
+            if (stream != null && stream.externalSubtitles.isNotEmpty() && !retriedWithoutExternalSubs) {
+                retriedWithoutExternalSubs = true
+                prepareAndPlayInternal(
+                    stream = stream.copy(externalSubtitles = emptyList()),
+                    forceHls = retriedForcedHls
+                )
+                return
+            }
+
+            // Auto-recover if an extensionless IPTV VOD/stream URL is actually HLS
+            val isParserOrManifestError = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+            if (stream != null && isParserOrManifestError && !retriedForcedHls) {
+                retriedForcedHls = true
+                prepareAndPlayInternal(
+                    stream = stream.copy(externalSubtitles = emptyList()),
+                    forceHls = true
+                )
+                return
+            }
+
             val friendlyMessage = when (error.errorCode) {
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-                    "No se pudo conectar con la transmisión. Verifica tu conexión a internet."
+                    "No se pudo conectar con la fuente. Prueba otra fuente de addon o verifica tu conexión."
                 PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
                 PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
-                    "El contenido no está disponible o el enlace devolvió un error del servidor."
+                    "El enlace devolvió un error del servidor o ya expiró. Prueba otra fuente disponible."
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
-                    "El formato del flujo no es compatible o está dañado."
+                    "Formato de video no compatible con este enlace. Prueba otra fuente Stremio/Nuvio."
                 PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                 PlaybackException.ERROR_CODE_DECODING_FAILED ->
-                    "Error al decodificar el video en este dispositivo."
+                    "No se pudo decodificar este archivo en el dispositivo. Intenta con otra fuente."
                 else -> "Error de reproducción: ${error.localizedMessage ?: "Señal interrumpida"}"
             }
             _uiState.update {
@@ -192,37 +245,112 @@ class VortexPlayerController(
         }
     }
 
-    fun playStream(stream: PlayableStream, epgPrograms: List<EpgProgram> = emptyList()) {
+    fun playStream(
+        stream: PlayableStream,
+        epgPrograms: List<EpgProgram> = emptyList(),
+        vodSources: List<VodSourceOption> = emptyList(),
+        episodes: List<AddonEpisode> = emptyList(),
+        activeEpisodeId: String? = null
+    ) {
         lastStream = stream
+        retriedWithoutExternalSubs = false
+        retriedForcedHls = false
+
+        val vodMode = stream.isVod ||
+            stream.channel.category == StreamCategory.PELICULAS ||
+            stream.channel.category == StreamCategory.SERIES ||
+            looksLikeVodFile(stream.streamUrl)
+
         _uiState.update {
             it.copy(
                 activeChannel = stream.channel,
                 isBuffering = true,
                 errorMessage = null,
+                isLiveStream = !vodMode,
+                isVodContent = vodMode,
+                mediaOverview = stream.overview,
+                seasonEpisodeLabel = stream.seasonEpisodeLabel,
+                sourceLabel = stream.sourceLabel.ifBlank { stream.channel.rawGroupTitle },
+                activeStreamUrl = stream.streamUrl,
+                vodSources = vodSources.ifEmpty {
+                    if (vodMode) {
+                        listOf(
+                            VodSourceOption(
+                                id = "active_m3u_${stream.channel.id}",
+                                title = stream.channel.name,
+                                details = stream.sourceLabel.ifBlank { stream.channel.rawGroupTitle },
+                                streamUrl = stream.streamUrl,
+                                headers = stream.headers,
+                                sourceBadge = "M3U",
+                                externalSubtitles = stream.externalSubtitles,
+                                isFromM3u = true
+                            )
+                        )
+                    } else {
+                        emptyList()
+                    }
+                },
+                episodes = episodes,
+                activeEpisodeId = activeEpisodeId,
                 currentPositionMs = 0L,
                 durationMs = 0L,
-                upcomingPrograms = epgPrograms,
+                upcomingPrograms = if (vodMode) emptyList() else epgPrograms,
                 audioTracks = emptyList(),
                 subtitleTracks = emptyList(),
                 externalSubtitlesCount = stream.externalSubtitles.size
             )
         }
 
-        val httpFactory = OkHttpDataSource.Factory(okHttpClient).apply {
-            val props = LinkedHashMap<String, String>()
-            props["User-Agent"] = stream.headers["User-Agent"] ?: "VortexTV/1.0 (Android)"
-            stream.headers.forEach { (k, v) -> props[k] = v }
-            setDefaultRequestProperties(props)
+        prepareAndPlayInternal(stream = stream, forceHls = false)
+    }
+
+    fun updateVodContext(
+        vodSources: List<VodSourceOption>,
+        episodes: List<AddonEpisode>,
+        overview: String
+    ) {
+        _uiState.update { current ->
+            current.copy(
+                vodSources = vodSources.ifEmpty { current.vodSources },
+                episodes = episodes.ifEmpty { current.episodes },
+                mediaOverview = overview.ifBlank { current.mediaOverview }
+            )
         }
+    }
+
+    private fun prepareAndPlayInternal(stream: PlayableStream, forceHls: Boolean) {
+        val sanitizedUrl = sanitizeStreamUrl(stream.streamUrl)
+        val mergedHeaders = LinkedHashMap<String, String>()
+        var customUa: String? = null
+        stream.headers.forEach { (k, v) ->
+            if (k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
+                customUa = v.trim()
+            } else if (v.isNotBlank()) {
+                mergedHeaders[k] = v.trim()
+            }
+        }
+        val resolvedUa = customUa
+            ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        mergedHeaders["User-Agent"] = resolvedUa
+
+        val httpFactory = OkHttpDataSource.Factory(okHttpClient)
+            .setUserAgent(resolvedUa)
+            .setDefaultRequestProperties(mergedHeaders)
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
-        val uri = Uri.parse(stream.streamUrl)
-        val isHls = stream.streamUrl.contains(".m3u8", ignoreCase = true) ||
-            stream.streamUrl.contains("m3u8", ignoreCase = true)
+        val uri = Uri.parse(sanitizedUrl)
+        val lowerPath = uri.path?.lowercase().orEmpty()
+        val isHls = forceHls ||
+            lowerPath.endsWith(".m3u8") ||
+            lowerPath.contains(".m3u8") ||
+            sanitizedUrl.contains("format=m3u8", ignoreCase = true) ||
+            sanitizedUrl.contains("output=m3u8", ignoreCase = true) ||
+            sanitizedUrl.contains("output=hls", ignoreCase = true)
 
-        val subtitleConfigs = stream.externalSubtitles.map { sub ->
-            buildSubtitleConfig(sub)
-        }
+        val subtitleConfigs = stream.externalSubtitles
+            .filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+            .take(6)
+            .map { buildSubtitleConfig(it) }
 
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(uri)
@@ -234,17 +362,39 @@ class VortexPlayerController(
         }
 
         val mediaItem = mediaItemBuilder.build()
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+
         val mediaSource = if (isHls && subtitleConfigs.isEmpty()) {
             HlsMediaSource.Factory(dataSourceFactory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
         } else {
-            DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
+            DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+                .createMediaSource(mediaItem)
         }
 
+        exoPlayer.stop()
+        exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
         exoPlayer.setMediaSource(mediaSource)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+    }
+
+    private fun sanitizeStreamUrl(raw: String): String {
+        return raw.trim().replace(" ", "%20")
+    }
+
+    private fun looksLikeVodFile(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains(".mp4") ||
+            lower.contains(".mkv") ||
+            lower.contains(".avi") ||
+            lower.contains(".mov") ||
+            lower.contains(".webm") ||
+            lower.contains("/movie/") ||
+            lower.contains("/series/")
     }
 
     fun selectAudioPreference(pref: AudioLanguagePreference) {
@@ -260,7 +410,6 @@ class VortexPlayerController(
         }
         exoPlayer.trackSelectionParameters = builder.build()
 
-        // Also match an explicit track immediately if one matches the language
         if (pref.codes.isNotEmpty()) {
             val matching = _uiState.value.audioTracks.firstOrNull { track ->
                 val lang = track.languageCode.lowercase()
@@ -325,6 +474,15 @@ class VortexPlayerController(
         if (match != null) {
             selectSpecificSubtitleTrack(match)
         }
+    }
+
+    fun cyclePlaybackSpeed() {
+        val speeds = listOf(1.0f, 1.25f, 1.5f, 0.75f)
+        val current = _uiState.value.playbackSpeed
+        val idx = speeds.indexOfFirst { kotlin.math.abs(it - current) < 0.05f }
+        val next = speeds[(idx + 1) % speeds.size]
+        exoPlayer.setPlaybackSpeed(next)
+        _uiState.update { it.copy(playbackSpeed = next) }
     }
 
     private fun refreshTrackLists(tracks: Tracks) {
@@ -414,12 +572,17 @@ class VortexPlayerController(
             .setMimeType(mime)
             .setLanguage(sub.lang)
             .setLabel(sub.label)
-            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+            .setSelectionFlags(0)
             .build()
     }
 
     fun retryCurrentStream() {
-        lastStream?.let { playStream(it, _uiState.value.upcomingPrograms) }
+        lastStream?.let {
+            retriedWithoutExternalSubs = false
+            retriedForcedHls = false
+            _uiState.update { state -> state.copy(isBuffering = true, errorMessage = null) }
+            prepareAndPlayInternal(it, forceHls = false)
+        }
     }
 
     fun togglePlayPause() {
@@ -435,9 +598,9 @@ class VortexPlayerController(
     }
 
     fun seekTo(positionMs: Long) {
-        if (!exoPlayer.isCurrentMediaItemLive && exoPlayer.isCurrentMediaItemSeekable) {
+        if (exoPlayer.isCurrentMediaItemSeekable || _uiState.value.isVodContent) {
             exoPlayer.seekTo(positionMs.coerceAtLeast(0L))
-            _uiState.update { it.copy(currentPositionMs = positionMs) }
+            _uiState.update { it.copy(currentPositionMs = positionMs.coerceAtLeast(0L)) }
         }
     }
 
@@ -487,6 +650,7 @@ class VortexPlayerController(
                 activeChannel = null,
                 isPlaying = false,
                 isBuffering = false,
+                isVodContent = false,
                 errorMessage = null,
                 isFullscreen = false
             )
@@ -503,11 +667,17 @@ class VortexPlayerController(
         progressJob?.cancel()
         progressJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
+                val dur = exoPlayer.duration.coerceAtLeast(0L)
+                val live = if (_uiState.value.isVodContent && dur > 0L) {
+                    false
+                } else {
+                    exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET
+                }
                 _uiState.update {
                     it.copy(
                         currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                        durationMs = exoPlayer.duration.coerceAtLeast(0L),
-                        isLiveStream = exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET
+                        durationMs = dur,
+                        isLiveStream = live
                     )
                 }
                 delay(1000L)

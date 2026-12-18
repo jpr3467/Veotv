@@ -90,8 +90,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.example.R
+import com.example.model.AddonEpisode
 import com.example.model.Channel
 import com.example.model.ChannelWithEpg
+import com.example.model.VodSourceOption
 import com.example.player.AudioLanguagePreference
 import com.example.player.PlayerUiState
 import com.example.player.VortexPlayerController
@@ -119,6 +121,8 @@ fun PlayerScreen(
     onPlayChannel: (Channel) -> Unit,
     onToggleFavorite: (Channel) -> Unit,
     onShowChannelInfo: (ChannelWithEpg) -> Unit,
+    onSwitchVodSource: (VodSourceOption) -> Unit = {},
+    onSelectVodEpisode: (AddonEpisode) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val activeChannel = playerState.activeChannel
@@ -183,6 +187,31 @@ fun PlayerScreen(
                     Text("Volver al catálogo")
                 }
             }
+        }
+        return
+    }
+
+    if (playerState.isVodContent) {
+        VodPlayerView(
+            playerController = playerController,
+            playerState = playerState,
+            activeChannel = activeChannel,
+            isWideLayout = isWideLayout,
+            controlsVisible = controlsVisible,
+            onToggleControls = { controlsVisible = !controlsVisible },
+            onBack = onBack,
+            onToggleFavorite = onToggleFavorite,
+            onOpenTracks = { showTracksSheet = true },
+            onSwitchSource = onSwitchVodSource,
+            onSelectEpisode = onSelectVodEpisode,
+            modifier = modifier
+        )
+        if (showTracksSheet) {
+            AudioAndSubtitleSheet(
+                playerController = playerController,
+                playerState = playerState,
+                onDismiss = { showTracksSheet = false }
+            )
         }
         return
     }

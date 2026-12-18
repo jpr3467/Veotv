@@ -9,19 +9,21 @@ import com.example.data.repository.PlayableStream
 import com.example.model.AddonEpisode
 import com.example.model.AddonMediaItem
 import com.example.model.AddonPlatform
-import com.example.model.AddonStreamOption
 import com.example.model.Channel
 import com.example.model.ChannelWithEpg
 import com.example.model.EpgProgram
 import com.example.model.InstalledAddon
 import com.example.model.Playlist
 import com.example.model.StreamCategory
+import com.example.model.VodSourceOption
 import com.example.model.WatchHistoryItem
+import com.example.parser.M3uTitleCleaner
 import com.example.player.PlayerUiState
 import com.example.player.VortexPlayerController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +40,7 @@ enum class AppDestination(val route: String, val label: String) {
     HOME("home", "Inicio"),
     LIVE_CHANNELS("live_channels", "Canales"),
     MOVIES_SERIES("movies_series", "Películas y Series"),
+    VOD_DETAIL("vod_detail", "Detalle"),
     EPG("epg", "Guía EPG"),
     FAVORITES("favorites", "Favoritos"),
     PLAYLISTS("playlists", "Listas M3U"),
@@ -58,11 +61,23 @@ data class ImportFeedbackState(
     val successMessage: String? = null
 )
 
-data class AddonSelectionState(
-    val selectedMedia: AddonMediaItem? = null,
+data class VodDetailUiState(
+    val title: String = "",
+    val mediaType: String = "movie", // "movie" or "series"
+    val posterUrl: String = "",
+    val backgroundUrl: String = "",
+    val releaseInfo: String = "",
+    val description: String = "",
+    val genres: List<String> = emptyList(),
+    val m3uChannel: Channel? = null,
+    val addonMediaItem: AddonMediaItem? = null,
     val episodes: List<AddonEpisode> = emptyList(),
-    val streams: List<AddonStreamOption> = emptyList(),
-    val isLoading: Boolean = false,
+    val selectedSeason: Int = 1,
+    val selectedEpisode: AddonEpisode? = null,
+    val sources: List<VodSourceOption> = emptyList(),
+    val isLoadingMeta: Boolean = false,
+    val isLoadingStreams: Boolean = false,
+    val torrentOnlyCount: Int = 0,
     val errorMessage: String? = null
 )
 
@@ -90,7 +105,7 @@ data class MainUiState(
     val addons: List<InstalledAddon> = emptyList(),
     val addonCatalogItems: List<AddonMediaItem> = emptyList(),
     val isLoadingAddonCatalog: Boolean = false,
-    val addonSelection: AddonSelectionState = AddonSelectionState()
+    val vodDetail: VodDetailUiState = VodDetailUiState()
 )
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -115,7 +130,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _addonCatalogItems = MutableStateFlow<List<AddonMediaItem>>(emptyList())
     private val _isLoadingAddonCatalog = MutableStateFlow(false)
-    private val _addonSelection = MutableStateFlow(AddonSelectionState())
+    private val _vodDetail = MutableStateFlow(VodDetailUiState())
+
+    private var vodLoadJob: Job? = null
+    private var catalogRefreshJob: Job? = null
 
     val playerState: StateFlow<PlayerUiState> = playerController.uiState
 
@@ -177,9 +195,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.observeAddons(),
         _addonCatalogItems,
         _isLoadingAddonCatalog,
-        _addonSelection
-    ) { addons, catalog, loading, selection ->
-        AddonSnapshot(addons, catalog, loading, selection)
+        _vodDetail
+    ) { addons, catalog, loading, vodDetail ->
+        AddonSnapshot(addons, catalog, loading, vodDetail)
     }
 
     private val filterControlStateFlow = combine(
@@ -240,7 +258,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             addons = extra.addonSnapshot.addons,
             addonCatalogItems = extra.addonSnapshot.catalogItems,
             isLoadingAddonCatalog = extra.addonSnapshot.isLoadingCatalog,
-            addonSelection = extra.addonSnapshot.selection
+            vodDetail = extra.addonSnapshot.vodDetail
         )
     }
         .flowOn(Dispatchers.Default)
@@ -255,6 +273,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.observeAddons().collect { addons ->
                 if (addons.any { it.isEnabled } && _addonCatalogItems.value.isEmpty()) {
                     refreshAddonCatalogs()
+                } else if (addons.none { it.isEnabled }) {
+                    _addonCatalogItems.value = emptyList()
                 }
             }
         }
@@ -278,6 +298,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateMoviesSeriesQuery(query: String) {
         _moviesSeriesQuery.value = query
         _moviesSeriesLimit.value = 120
+        if (uiState.value.addons.any { it.isEnabled }) {
+            catalogRefreshJob?.cancel()
+            catalogRefreshJob = viewModelScope.launch {
+                kotlinx.coroutines.delay(350)
+                refreshAddonCatalogs(query)
+            }
+        }
     }
 
     fun loadMoreMoviesSeries() {
@@ -297,6 +324,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedChannelInfo.value = channel
     }
 
+    fun isVodChannel(channel: Channel): Boolean {
+        return channel.category == StreamCategory.PELICULAS ||
+            channel.category == StreamCategory.SERIES ||
+            channel.maskedStreamUrl.contains(".mp4", ignoreCase = true) ||
+            channel.maskedStreamUrl.contains(".mkv", ignoreCase = true) ||
+            channel.maskedStreamUrl.contains(".avi", ignoreCase = true)
+    }
+
     fun playChannel(channel: Channel, onOpenPlayer: () -> Unit = {}) {
         viewModelScope.launch {
             val playable = repository.resolvePlayableStream(channel.id)
@@ -306,10 +341,345 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            val epg = repository.getUpcomingEpgForChannel(channel)
+            val epg = if (playable.isVod) emptyList() else repository.getUpcomingEpgForChannel(channel)
             playerController.playStream(playable, epg)
             repository.recordWatchHistory(channel.id, channel.playlistId)
             onOpenPlayer()
+        }
+    }
+
+    fun openVodFromChannel(channel: Channel, onOpenDetail: () -> Unit) {
+        val isSeries = channel.category == StreamCategory.SERIES
+        val cleaned = M3uTitleCleaner.clean(channel.name)
+        _vodDetail.value = VodDetailUiState(
+            title = cleaned.title.ifBlank { channel.name },
+            mediaType = if (isSeries) "series" else "movie",
+            posterUrl = channel.logoUrl,
+            backgroundUrl = channel.logoUrl,
+            releaseInfo = listOfNotNull(cleaned.year, channel.rawGroupTitle.takeIf { it.isNotBlank() }).joinToString(" • "),
+            m3uChannel = channel,
+            isLoadingMeta = true,
+            isLoadingStreams = true
+        )
+        onOpenDetail()
+
+        vodLoadJob?.cancel()
+        vodLoadJob = viewModelScope.launch {
+            val m3uPlayable = repository.resolvePlayableStream(channel.id)
+            val m3uSource = m3uPlayable?.let {
+                VodSourceOption(
+                    id = "m3u_${channel.id}",
+                    title = channel.name,
+                    details = "Lista M3U • ${channel.rawGroupTitle}",
+                    streamUrl = it.streamUrl,
+                    headers = it.headers,
+                    sourceBadge = "M3U",
+                    isFromM3u = true
+                )
+            }
+            if (m3uSource != null) {
+                _vodDetail.update { it.copy(sources = listOf(m3uSource)) }
+            }
+
+            // Match M3U title with Stremio/Nuvio catalog / Cinemeta so addons apply automatically
+            val matchedAddonItem = repository.resolveMediaMatchForM3uTitle(channel.name, isSeries)
+            if (matchedAddonItem == null) {
+                _vodDetail.update {
+                    it.copy(
+                        isLoadingMeta = false,
+                        isLoadingStreams = false,
+                        errorMessage = if (uiState.value.addons.none { a -> a.isEnabled }) {
+                            "Agrega un addon de Stremio o Nuvio para obtener más fuentes y subtítulos."
+                        } else null
+                    )
+                }
+                return@launch
+            }
+
+            val meta = repository.loadAddonMeta(matchedAddonItem.addonDbId, matchedAddonItem.type, matchedAddonItem.id)
+                .getOrNull()
+
+            val episodes = meta?.episodes.orEmpty()
+            val targetEpisode = if (matchedAddonItem.type == "series" && episodes.isNotEmpty()) {
+                if (cleaned.season != null && cleaned.episode != null) {
+                    episodes.firstOrNull { it.season == cleaned.season && it.episode == cleaned.episode }
+                        ?: episodes.first()
+                } else {
+                    episodes.first()
+                }
+            } else null
+
+            _vodDetail.update { state ->
+                state.copy(
+                    title = matchedAddonItem.title.ifBlank { state.title },
+                    posterUrl = state.posterUrl.ifBlank { meta?.posterUrl.orEmpty().ifBlank { matchedAddonItem.posterUrl } },
+                    backgroundUrl = meta?.backgroundUrl.orEmpty().ifBlank { matchedAddonItem.backgroundUrl.ifBlank { state.posterUrl } },
+                    releaseInfo = meta?.releaseInfo.orEmpty().ifBlank { matchedAddonItem.releaseInfo.ifBlank { state.releaseInfo } },
+                    description = meta?.description.orEmpty().ifBlank { matchedAddonItem.description },
+                    genres = meta?.genres.orEmpty(),
+                    addonMediaItem = matchedAddonItem,
+                    episodes = episodes,
+                    selectedSeason = targetEpisode?.season ?: episodes.firstOrNull()?.season ?: 1,
+                    selectedEpisode = targetEpisode,
+                    isLoadingMeta = false
+                )
+            }
+
+            val streamTargetId = targetEpisode?.id ?: matchedAddonItem.id
+            fetchAndMergeAddonStreams(
+                mediaType = matchedAddonItem.type,
+                targetId = streamTargetId,
+                keepM3uSource = m3uSource
+            )
+        }
+    }
+
+    fun openVodFromAddon(item: AddonMediaItem, onOpenDetail: () -> Unit) {
+        _vodDetail.value = VodDetailUiState(
+            title = item.title,
+            mediaType = item.type,
+            posterUrl = item.posterUrl,
+            backgroundUrl = item.backgroundUrl.ifBlank { item.posterUrl },
+            releaseInfo = item.releaseInfo,
+            description = item.description,
+            addonMediaItem = item,
+            isLoadingMeta = true,
+            isLoadingStreams = true
+        )
+        onOpenDetail()
+
+        vodLoadJob?.cancel()
+        vodLoadJob = viewModelScope.launch {
+            val meta = repository.loadAddonMeta(item.addonDbId, item.type, item.id).getOrNull()
+            val episodes = meta?.episodes.orEmpty()
+            val firstEpisode = if (item.type == "series") episodes.firstOrNull() else null
+
+            _vodDetail.update { state ->
+                state.copy(
+                    posterUrl = state.posterUrl.ifBlank { meta?.posterUrl.orEmpty() },
+                    backgroundUrl = meta?.backgroundUrl.orEmpty().ifBlank { state.backgroundUrl },
+                    releaseInfo = meta?.releaseInfo.orEmpty().ifBlank { state.releaseInfo },
+                    description = meta?.description.orEmpty().ifBlank { state.description },
+                    genres = meta?.genres.orEmpty(),
+                    episodes = episodes,
+                    selectedSeason = firstEpisode?.season ?: 1,
+                    selectedEpisode = firstEpisode,
+                    isLoadingMeta = false
+                )
+            }
+
+            val targetId = firstEpisode?.id ?: item.id
+            fetchAndMergeAddonStreams(
+                mediaType = item.type,
+                targetId = targetId,
+                keepM3uSource = null
+            )
+        }
+    }
+
+    fun selectVodSeason(season: Int) {
+        _vodDetail.update { it.copy(selectedSeason = season) }
+    }
+
+    fun loadVodEpisodeStreams(episode: AddonEpisode) {
+        val current = _vodDetail.value
+        val m3uSource = current.sources.firstOrNull { it.isFromM3u }
+        _vodDetail.update {
+            it.copy(
+                selectedEpisode = episode,
+                isLoadingStreams = true,
+                errorMessage = null,
+                torrentOnlyCount = 0
+            )
+        }
+        vodLoadJob?.cancel()
+        vodLoadJob = viewModelScope.launch {
+            fetchAndMergeAddonStreams(
+                mediaType = "series",
+                targetId = episode.id,
+                keepM3uSource = m3uSource
+            )
+        }
+    }
+
+    fun refreshVodAddonStreams() {
+        val current = _vodDetail.value
+        val media = current.addonMediaItem
+        val m3uChannel = current.m3uChannel
+        if (media == null && m3uChannel != null) {
+            openVodFromChannel(m3uChannel) {}
+            return
+        }
+        if (media == null) return
+        val targetId = current.selectedEpisode?.id ?: media.id
+        val m3uSource = current.sources.firstOrNull { it.isFromM3u }
+        _vodDetail.update { it.copy(isLoadingStreams = true, errorMessage = null, torrentOnlyCount = 0) }
+        vodLoadJob?.cancel()
+        vodLoadJob = viewModelScope.launch {
+            fetchAndMergeAddonStreams(
+                mediaType = media.type,
+                targetId = targetId,
+                keepM3uSource = m3uSource
+            )
+        }
+    }
+
+    private suspend fun fetchAndMergeAddonStreams(
+        mediaType: String,
+        targetId: String,
+        keepM3uSource: VodSourceOption?
+    ) {
+        val baseList = listOfNotNull(keepM3uSource)
+        if (uiState.value.addons.none { it.isEnabled }) {
+            _vodDetail.update {
+                it.copy(
+                    sources = baseList,
+                    isLoadingStreams = false,
+                    errorMessage = if (baseList.isEmpty()) "No hay addons de Stremio o Nuvio activos." else null
+                )
+            }
+            return
+        }
+
+        repository.loadStreamsForMedia(mediaType, targetId)
+            .onSuccess { result ->
+                val addonSources = result.streams.mapIndexed { idx, opt ->
+                    val badgeParts = listOfNotNull(
+                        opt.addonName,
+                        opt.qualityTag.takeIf { it.isNotBlank() },
+                        opt.languageHint.takeIf { it.isNotBlank() }
+                    )
+                    VodSourceOption(
+                        id = "addon_${idx}_${opt.streamUrl.hashCode()}",
+                        title = opt.title,
+                        details = opt.subtitleInfo,
+                        streamUrl = opt.streamUrl,
+                        headers = opt.headers,
+                        sourceBadge = badgeParts.joinToString(" • "),
+                        externalSubtitles = opt.externalSubtitles,
+                        isFromM3u = false
+                    )
+                }
+                val combined = (baseList + addonSources).distinctBy { it.streamUrl }
+                val message = when {
+                    combined.isNotEmpty() -> null
+                    result.torrentOnlyCount > 0 ->
+                        "Tus addons devolvieron ${result.torrentOnlyCount} enlaces P2P (torrent) sin servidor HTTP/Debrid directo. Usa un addon HTTP como Nuvio o configura Debrid."
+                    else -> "Ningún addon activo devolvió enlaces reproducibles para este título."
+                }
+                _vodDetail.update {
+                    it.copy(
+                        sources = combined,
+                        isLoadingStreams = false,
+                        torrentOnlyCount = result.torrentOnlyCount,
+                        errorMessage = message
+                    )
+                }
+                // Update active player sources if already playing this title
+                if (playerState.value.isVodContent && playerState.value.activeChannel?.name == _vodDetail.value.title) {
+                    playerController.updateVodContext(combined, _vodDetail.value.episodes, _vodDetail.value.description)
+                }
+            }
+            .onFailure { err ->
+                _vodDetail.update {
+                    it.copy(
+                        sources = baseList,
+                        isLoadingStreams = false,
+                        errorMessage = err.message ?: "Error al consultar los addons."
+                    )
+                }
+            }
+    }
+
+    fun playVodSource(source: VodSourceOption, onOpenPlayer: () -> Unit) {
+        val detail = _vodDetail.value
+        val ep = detail.selectedEpisode
+        val epLabel = ep?.let { "T${it.season}:E${it.episode} • ${it.title}" }.orEmpty()
+        val channel = detail.m3uChannel ?: Channel(
+            id = -(detail.addonMediaItem?.id ?: detail.title).hashCode().toLong().let { if (it == 0L) 1L else it },
+            playlistId = -1L,
+            name = detail.title,
+            tvgId = detail.addonMediaItem?.id.orEmpty(),
+            tvgName = detail.title,
+            logoUrl = detail.posterUrl,
+            rawGroupTitle = source.sourceBadge,
+            category = if (detail.mediaType == "series") StreamCategory.SERIES else StreamCategory.PELICULAS,
+            maskedStreamUrl = source.sourceBadge,
+            language = "",
+            country = "",
+            isFavorite = false,
+            isFeatured = false,
+            sortOrder = 0
+        )
+
+        val playable = PlayableStream(
+            channel = channel,
+            streamUrl = source.streamUrl,
+            headers = source.headers,
+            externalSubtitles = source.externalSubtitles,
+            isVod = true,
+            overview = ep?.overview?.ifBlank { detail.description } ?: detail.description,
+            seasonEpisodeLabel = epLabel,
+            sourceLabel = source.sourceBadge
+        )
+
+        playerController.playStream(
+            stream = playable,
+            epgPrograms = emptyList(),
+            vodSources = detail.sources,
+            episodes = detail.episodes,
+            activeEpisodeId = ep?.id
+        )
+
+        detail.m3uChannel?.let { m3u ->
+            viewModelScope.launch {
+                repository.recordWatchHistory(m3u.id, m3u.playlistId)
+            }
+        }
+        onOpenPlayer()
+    }
+
+    fun switchVodSourceInPlayer(source: VodSourceOption) {
+        val currentState = playerState.value
+        val channel = currentState.activeChannel ?: return
+        val playable = PlayableStream(
+            channel = channel,
+            streamUrl = source.streamUrl,
+            headers = source.headers,
+            externalSubtitles = source.externalSubtitles,
+            isVod = true,
+            overview = currentState.mediaOverview,
+            seasonEpisodeLabel = currentState.seasonEpisodeLabel,
+            sourceLabel = source.sourceBadge
+        )
+        playerController.playStream(
+            stream = playable,
+            epgPrograms = emptyList(),
+            vodSources = currentState.vodSources,
+            episodes = currentState.episodes,
+            activeEpisodeId = currentState.activeEpisodeId
+        )
+    }
+
+    fun playVodEpisodeInPlayer(episode: AddonEpisode) {
+        val detail = _vodDetail.value
+        _vodDetail.update { it.copy(selectedEpisode = episode, isLoadingStreams = true) }
+        vodLoadJob?.cancel()
+        vodLoadJob = viewModelScope.launch {
+            val m3uSource = detail.sources.firstOrNull { it.isFromM3u }
+            fetchAndMergeAddonStreams(
+                mediaType = "series",
+                targetId = episode.id,
+                keepM3uSource = m3uSource
+            )
+            val bestSource = _vodDetail.value.sources.firstOrNull()
+            if (bestSource != null) {
+                playVodSource(bestSource) {}
+            } else {
+                _importFeedback.update {
+                    it.copy(errorMessage = "No se encontraron enlaces reproducibles para ${episode.title}.")
+                }
+            }
         }
     }
 
@@ -322,6 +692,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         successMessage = "Addon ${addon.platform.displayName} \"${addon.name}\" agregado."
                     )
                     refreshAddonCatalogs()
+                    if (_vodDetail.value.title.isNotBlank()) {
+                        refreshVodAddonStreams()
+                    }
                 }
                 .onFailure { err ->
                     _importFeedback.value = ImportFeedbackState(
@@ -335,6 +708,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.setAddonEnabled(addonId, enabled)
             refreshAddonCatalogs()
+            if (_vodDetail.value.title.isNotBlank()) {
+                refreshVodAddonStreams()
+            }
         }
     }
 
@@ -343,6 +719,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.deleteAddon(addonId)
             _importFeedback.value = ImportFeedbackState(successMessage = "Addon eliminado.")
             refreshAddonCatalogs()
+            if (_vodDetail.value.title.isNotBlank()) {
+                refreshVodAddonStreams()
+            }
         }
     }
 
@@ -360,102 +739,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openAddonMedia(item: AddonMediaItem) {
-        viewModelScope.launch {
-            _addonSelection.value = AddonSelectionState(
-                selectedMedia = item,
-                isLoading = true
-            )
-            if (item.type == "series") {
-                val episodes = repository.loadSeriesEpisodes(item.addonDbId, item.type, item.id)
-                    .getOrDefault(emptyList())
-                if (episodes.isNotEmpty()) {
-                    _addonSelection.update {
-                        it.copy(episodes = episodes, isLoading = false)
-                    }
-                    return@launch
-                }
-            }
-            val streamsRes = repository.loadStreamsForMedia(item.type, item.id)
-            streamsRes.onSuccess { streams ->
-                _addonSelection.update {
-                    it.copy(
-                        streams = streams,
-                        isLoading = false,
-                        errorMessage = if (streams.isEmpty()) "Ningún addon activo devolvió enlaces para este título." else null
-                    )
-                }
-            }.onFailure { err ->
-                _addonSelection.update {
-                    it.copy(isLoading = false, errorMessage = err.message ?: "Error al buscar enlaces.")
-                }
-            }
-        }
-    }
-
-    fun loadEpisodeStreams(item: AddonMediaItem, episode: AddonEpisode) {
-        viewModelScope.launch {
-            _addonSelection.update { it.copy(isLoading = true, errorMessage = null, streams = emptyList()) }
-            repository.loadStreamsForMedia("series", episode.id)
-                .onSuccess { streams ->
-                    _addonSelection.update {
-                        it.copy(
-                            streams = streams,
-                            isLoading = false,
-                            errorMessage = if (streams.isEmpty()) "No se encontraron enlaces para este episodio." else null
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    _addonSelection.update {
-                        it.copy(isLoading = false, errorMessage = err.message ?: "Error al cargar episodio.")
-                    }
-                }
-        }
-    }
-
-    fun playAddonStream(media: AddonMediaItem, stream: AddonStreamOption, onOpenPlayer: () -> Unit) {
-        val syntheticChannel = Channel(
-            id = -media.id.hashCode().toLong().let { if (it == 0L) -1L else it },
-            playlistId = -1L,
-            name = media.title,
-            tvgId = media.id,
-            tvgName = media.title,
-            logoUrl = media.posterUrl,
-            rawGroupTitle = stream.addonName,
-            category = if (media.type == "series") StreamCategory.SERIES else StreamCategory.PELICULAS,
-            maskedStreamUrl = stream.addonName,
-            language = "",
-            country = "",
-            isFavorite = false,
-            isFeatured = false,
-            sortOrder = 0
-        )
-        val playable = PlayableStream(
-            channel = syntheticChannel,
-            streamUrl = stream.streamUrl,
-            headers = stream.headers,
-            externalSubtitles = stream.externalSubtitles
-        )
-        _addonSelection.value = AddonSelectionState()
-        playerController.playStream(playable)
-        onOpenPlayer()
-    }
-
-    fun dismissAddonSelection() {
-        _addonSelection.value = AddonSelectionState()
-    }
-
     fun toggleFavorite(channel: Channel) {
         if (channel.id <= 0L) return
         viewModelScope.launch {
-            repository.toggleFavorite(channel.id, !channel.isFavorite)
-            val active = playerState.value.activeChannel
-            if (active?.id == channel.id) {
-                val updated = active.copy(isFavorite = !channel.isFavorite)
-                _selectedChannelInfo.update { current ->
-                    if (current?.channel?.id == channel.id) current.copy(channel = updated) else current
-                }
+            val nextFav = !channel.isFavorite
+            repository.toggleFavorite(channel.id, nextFav)
+            val updated = channel.copy(isFavorite = nextFav)
+            _vodDetail.update { current ->
+                if (current.m3uChannel?.id == channel.id) current.copy(m3uChannel = updated) else current
+            }
+            _selectedChannelInfo.update { current ->
+                if (current?.channel?.id == channel.id) current.copy(channel = updated) else current
             }
         }
     }
@@ -588,7 +882,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val addons: List<InstalledAddon>,
         val catalogItems: List<AddonMediaItem>,
         val isLoadingCatalog: Boolean,
-        val selection: AddonSelectionState
+        val vodDetail: VodDetailUiState
     )
 
     private data class FilterControls(

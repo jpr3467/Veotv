@@ -402,7 +402,12 @@ fun MiniPlayerBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        LivePillBadge(text = if (playerState.errorMessage != null) "ERROR" else "EN VIVO")
+                        val badgeLabel = when {
+                            playerState.errorMessage != null -> "ERROR"
+                            playerState.isVodContent -> if (active.category == com.example.model.StreamCategory.SERIES) "SERIE" else "PELÍCULA"
+                            else -> "EN VIVO"
+                        }
+                        LivePillBadge(text = badgeLabel)
                         Text(
                             text = active.name,
                             style = MaterialTheme.typography.titleSmall,
@@ -412,6 +417,7 @@ fun MiniPlayerBar(
                         )
                     }
                     val statusText = playerState.errorMessage
+                        ?: playerState.seasonEpisodeLabel.takeIf { it.isNotBlank() }
                         ?: playerState.upcomingPrograms.firstOrNull()?.title
                         ?: active.category.displayName
                     Text(

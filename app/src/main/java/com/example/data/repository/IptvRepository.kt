@@ -16,8 +16,10 @@ import com.example.data.local.WatchHistoryEntity
 import com.example.model.AddonCatalogSpec
 import com.example.model.AddonEpisode
 import com.example.model.AddonMediaItem
+import com.example.model.AddonMetaDetail
 import com.example.model.AddonPlatform
 import com.example.model.AddonStreamOption
+import com.example.model.AddonStreamsFetchResult
 import com.example.model.AddonSubtitleTrack
 import com.example.model.Channel
 import com.example.model.EpgProgram
@@ -27,6 +29,7 @@ import com.example.model.PlaylistSourceType
 import com.example.model.StreamCategory
 import com.example.model.WatchHistoryItem
 import com.example.parser.M3uParser
+import com.example.parser.M3uTitleCleaner
 import com.example.parser.ParsedM3uPlaylist
 import com.example.parser.StremioAddonClient
 import com.example.parser.XmltvEpgParser
@@ -53,7 +56,11 @@ data class PlayableStream(
     val channel: Channel,
     val streamUrl: String,
     val headers: Map<String, String>,
-    val externalSubtitles: List<AddonSubtitleTrack> = emptyList()
+    val externalSubtitles: List<AddonSubtitleTrack> = emptyList(),
+    val isVod: Boolean = false,
+    val overview: String = "",
+    val seasonEpisodeLabel: String = "",
+    val sourceLabel: String = ""
 )
 
 class IptvRepository(
@@ -64,6 +71,7 @@ class IptvRepository(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 ) {
     private val playlistDao: PlaylistDao = database.playlistDao()
@@ -189,46 +197,150 @@ class IptvRepository(
     ): Result<List<AddonMediaItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val enabled = addonDao.getEnabledAddons()
-            val catalogAddons = enabled.map { it.toDomain() }.filter { it.catalogs.isNotEmpty() }
-            if (catalogAddons.isEmpty()) return@runCatching emptyList()
+            if (enabled.isEmpty()) return@runCatching emptyList()
 
-            coroutineScope {
-                val jobs = catalogAddons.flatMap { addon ->
-                    val matchingCatalogs = addon.catalogs.filter { spec ->
-                        (typeFilter == null || spec.type.equals(typeFilter, ignoreCase = true)) &&
-                            (spec.type == "movie" || spec.type == "series")
-                    }.take(2)
-                    matchingCatalogs.map { spec ->
-                        async {
-                            val entity = addonDao.getAddonById(addon.id) ?: return@async emptyList()
-                            runCatching {
-                                addonClient.fetchCatalog(
-                                    baseUrl = entity.baseUrl,
-                                    addonName = addon.name,
-                                    addonDbId = addon.id,
-                                    type = spec.type,
-                                    catalogId = spec.id,
-                                    searchQuery = searchQuery
-                                ).take(30)
-                            }.getOrDefault(emptyList())
+            val catalogAddons = enabled.map { it.toDomain() }.filter { addon ->
+                addon.catalogs.any { it.type == "movie" || it.type == "series" }
+            }
+
+            if (catalogAddons.isNotEmpty()) {
+                val items = coroutineScope {
+                    val jobs = catalogAddons.flatMap { addon ->
+                        val matchingCatalogs = addon.catalogs.filter { spec ->
+                            (typeFilter == null || spec.type.equals(typeFilter, ignoreCase = true)) &&
+                                (spec.type == "movie" || spec.type == "series")
+                        }.take(2)
+                        matchingCatalogs.map { spec ->
+                            async {
+                                val entity = addonDao.getAddonById(addon.id) ?: return@async emptyList()
+                                runCatching {
+                                    addonClient.fetchCatalog(
+                                        baseUrl = entity.baseUrl,
+                                        addonName = addon.name,
+                                        addonDbId = addon.id,
+                                        type = spec.type,
+                                        catalogId = spec.id,
+                                        searchQuery = searchQuery
+                                    ).take(30)
+                                }.getOrDefault(emptyList())
+                            }
                         }
                     }
+                    jobs.awaitAll().flatten().distinctBy { "${it.type}:${it.id}" }
                 }
-                jobs.awaitAll().flatten().distinctBy { "${it.type}:${it.id}" }
+                if (items.isNotEmpty()) return@runCatching items
+            }
+
+            // Stream-only addons (like Nuvio / Torrentio / WebStreamr) have no catalogs of their own.
+            // Query Stremio's official Cinemeta catalog so movies & series are browsable and playable via the active addons.
+            val typesToFetch = when (typeFilter) {
+                "movie" -> listOf("movie")
+                "series" -> listOf("series")
+                else -> listOf("movie", "series")
+            }
+            coroutineScope {
+                typesToFetch.map { type ->
+                    async {
+                        runCatching {
+                            addonClient.fetchCatalog(
+                                baseUrl = StremioAddonClient.CINEMETA_BASE_URL,
+                                addonName = "Catálogo Addons",
+                                addonDbId = -1L,
+                                type = type,
+                                catalogId = "top",
+                                searchQuery = searchQuery
+                            ).take(24)
+                        }.getOrDefault(emptyList())
+                    }
+                }.awaitAll().flatten().distinctBy { "${it.type}:${it.id}" }
             }
         }
     }
 
-    suspend fun loadSeriesEpisodes(addonDbId: Long, type: String, mediaId: String): Result<List<AddonEpisode>> =
+    suspend fun loadAddonMeta(addonDbId: Long, type: String, mediaId: String): Result<AddonMetaDetail> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val addon = addonDao.getAddonById(addonDbId)
-                    ?: throw IllegalStateException("Addon no encontrado")
-                addonClient.fetchSeriesEpisodes(addon.baseUrl, type, mediaId)
+                if (addonDbId > 0L) {
+                    val primary = addonDao.getAddonById(addonDbId)
+                    if (primary != null) {
+                        val detail = runCatching {
+                            addonClient.fetchMetaDetail(primary.baseUrl, type, mediaId)
+                        }.getOrNull()
+                        if (detail != null && (detail.description.isNotBlank() || detail.episodes.isNotEmpty())) {
+                            return@runCatching detail
+                        }
+                    }
+                }
+
+                val enabledMetaAddons = addonDao.getEnabledAddons().filter {
+                    it.resourcesJson.contains("meta", ignoreCase = true)
+                }
+                for (entity in enabledMetaAddons) {
+                    val detail = runCatching {
+                        addonClient.fetchMetaDetail(entity.baseUrl, type, mediaId)
+                    }.getOrNull()
+                    if (detail != null && (detail.description.isNotBlank() || detail.episodes.isNotEmpty())) {
+                        return@runCatching detail
+                    }
+                }
+
+                addonClient.fetchMetaDetail(StremioAddonClient.CINEMETA_BASE_URL, type, mediaId)
             }
         }
 
-    suspend fun loadStreamsForMedia(type: String, mediaId: String): Result<List<AddonStreamOption>> =
+    suspend fun resolveMediaMatchForM3uTitle(rawTitle: String, isSeries: Boolean): AddonMediaItem? =
+        withContext(Dispatchers.IO) {
+            val cleaned = M3uTitleCleaner.clean(rawTitle)
+            if (cleaned.title.isBlank()) return@withContext null
+            val targetType = if (isSeries) "series" else "movie"
+
+            val enabled = addonDao.getEnabledAddons()
+            val catalogAddons = enabled.map { it.toDomain() }.filter { addon ->
+                addon.catalogs.any { it.type.equals(targetType, ignoreCase = true) }
+            }
+
+            val candidates = mutableListOf<AddonMediaItem>()
+            for (addon in catalogAddons.take(2)) {
+                val spec = addon.catalogs.firstOrNull { it.type.equals(targetType, ignoreCase = true) } ?: continue
+                val entity = addonDao.getAddonById(addon.id) ?: continue
+                runCatching {
+                    candidates += addonClient.fetchCatalog(
+                        baseUrl = entity.baseUrl,
+                        addonName = addon.name,
+                        addonDbId = addon.id,
+                        type = targetType,
+                        catalogId = spec.id,
+                        searchQuery = cleaned.title
+                    ).take(8)
+                }
+            }
+
+            if (candidates.isEmpty()) {
+                runCatching {
+                    candidates += addonClient.fetchCatalog(
+                        baseUrl = StremioAddonClient.CINEMETA_BASE_URL,
+                        addonName = "Cinemeta",
+                        addonDbId = -1L,
+                        type = targetType,
+                        catalogId = "top",
+                        searchQuery = cleaned.title
+                    ).take(8)
+                }
+            }
+
+            if (candidates.isEmpty()) return@withContext null
+
+            val normalizedTarget = cleaned.title.lowercase()
+            candidates.firstOrNull { item ->
+                item.title.equals(cleaned.title, ignoreCase = true) &&
+                    (cleaned.year == null || item.releaseInfo.contains(cleaned.year))
+            } ?: candidates.firstOrNull { item ->
+                item.title.lowercase().contains(normalizedTarget) ||
+                    normalizedTarget.contains(item.title.lowercase())
+            } ?: candidates.first()
+        }
+
+    suspend fun loadStreamsForMedia(type: String, mediaId: String): Result<AddonStreamsFetchResult> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val enabled = addonDao.getEnabledAddons()
@@ -238,12 +350,16 @@ class IptvRepository(
 
                 coroutineScope {
                     val streamJobs = enabled
-                        .filter { it.resourcesJson.contains("stream", ignoreCase = true) || it.toDomain().resources.isEmpty() }
+                        .filter {
+                            val domain = it.toDomain()
+                            (domain.resources.isEmpty() || domain.resources.any { r -> r.equals("stream", ignoreCase = true) }) &&
+                                (domain.types.isEmpty() || domain.types.any { t -> t.equals(type, ignoreCase = true) })
+                        }
                         .map { entity ->
                             async {
                                 runCatching {
                                     addonClient.fetchStreams(entity.baseUrl, entity.name, type, mediaId)
-                                }.getOrDefault(emptyList())
+                                }.getOrDefault(AddonStreamsFetchResult(emptyList(), 0))
                             }
                         }
 
@@ -257,10 +373,12 @@ class IptvRepository(
                             }
                         }
 
-                    val streams = streamJobs.awaitAll().flatten()
+                    val fetchedResults = streamJobs.awaitAll()
+                    val streams = fetchedResults.flatMap { it.streams }
+                    val torrentCount = fetchedResults.sumOf { it.torrentOnlyCount }
                     val extraSubs = subtitleJobs.awaitAll().flatten().distinctBy { it.url }
 
-                    if (extraSubs.isEmpty()) {
+                    val enrichedStreams = if (extraSubs.isEmpty()) {
                         streams
                     } else {
                         streams.map { opt ->
@@ -268,6 +386,10 @@ class IptvRepository(
                             opt.copy(externalSubtitles = combined)
                         }
                     }
+                    AddonStreamsFetchResult(
+                        streams = enrichedStreams,
+                        torrentOnlyCount = torrentCount
+                    )
                 }
             }
         }
@@ -519,10 +641,14 @@ class IptvRepository(
             putAll(playlistHeaders)
             putAll(channelHeaders)
         }
+        val domain = entity.toDomain()
+        val isVod = domain.category == StreamCategory.PELICULAS || domain.category == StreamCategory.SERIES
         PlayableStream(
-            channel = entity.toDomain(),
+            channel = domain,
             streamUrl = streamUrl,
-            headers = mergedHeaders
+            headers = mergedHeaders,
+            isVod = isVod,
+            sourceLabel = playlist?.name ?: domain.rawGroupTitle
         )
     }
 

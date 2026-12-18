@@ -30,7 +30,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tv
@@ -64,7 +63,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -76,22 +74,18 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
-import com.example.model.AddonEpisode
 import com.example.model.AddonMediaItem
 import com.example.model.AddonPlatform
-import com.example.model.AddonStreamOption
 import com.example.model.Channel
 import com.example.model.ChannelWithEpg
 import com.example.model.InstalledAddon
 import com.example.model.StreamCategory
-import com.example.ui.AddonSelectionState
 import com.example.ui.MainUiState
 import com.example.ui.MoviesSeriesFilter
 import com.example.ui.components.ChannelGridCard
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElevatedNavy
-import com.example.ui.theme.HighlightNavy
 import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.NavyOutline
 import com.example.ui.theme.ObsidianBlack
@@ -103,7 +97,7 @@ fun MoviesAndSeriesScreen(
     onSelectFilter: (MoviesSeriesFilter) -> Unit,
     onQueryChange: (String) -> Unit,
     onLoadMoreVod: () -> Unit,
-    onPlayChannel: (Channel) -> Unit,
+    onOpenVodChannel: (Channel) -> Unit,
     onToggleFavorite: (Channel) -> Unit,
     onShowChannelInfo: (ChannelWithEpg) -> Unit,
     onInstallAddon: (manifestUrl: String, platform: AddonPlatform) -> Unit,
@@ -111,9 +105,6 @@ fun MoviesAndSeriesScreen(
     onDeleteAddon: (Long) -> Unit,
     onRefreshAddons: () -> Unit,
     onOpenAddonMedia: (AddonMediaItem) -> Unit,
-    onSelectEpisode: (AddonMediaItem, AddonEpisode) -> Unit,
-    onPlayAddonStream: (AddonMediaItem, AddonStreamOption) -> Unit,
-    onDismissAddonSelection: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAddAddonDialog by remember { mutableStateOf(false) }
@@ -123,7 +114,6 @@ fun MoviesAndSeriesScreen(
     val seriesCount = uiState.categoryCounts[StreamCategory.SERIES] ?: 0
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Header action bar: Search + Addon buttons
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -165,7 +155,6 @@ fun MoviesAndSeriesScreen(
             }
         }
 
-        // Search bar
         OutlinedTextField(
             value = uiState.moviesSeriesQuery,
             onValueChange = onQueryChange,
@@ -180,7 +169,7 @@ fun MoviesAndSeriesScreen(
                     }
                     if (uiState.addons.any { it.isEnabled }) {
                         IconButton(onClick = onRefreshAddons) {
-                            Icon(Icons.Filled.Refresh, contentDescription = "Buscar en addons", tint = ElectricBlue)
+                            Icon(Icons.Filled.Refresh, contentDescription = "Actualizar addons", tint = ElectricBlue)
                         }
                     }
                 }
@@ -199,7 +188,6 @@ fun MoviesAndSeriesScreen(
                 .testTag("movies_series_search_input")
         )
 
-        // Filter chips: Todo / Películas / Series
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -231,7 +219,6 @@ fun MoviesAndSeriesScreen(
             }
         }
 
-        // Combined scrollable content (Addons catalog + M3U Películas/Series)
         val hasAddonsCatalog = uiState.addonCatalogItems.isNotEmpty()
         val hasVodChannels = uiState.moviesSeriesChannels.isNotEmpty()
 
@@ -320,7 +307,7 @@ fun MoviesAndSeriesScreen(
                         ChannelGridCard(
                             item = item,
                             isActive = item.channel.id == activeChannelId,
-                            onPlay = { onPlayChannel(item.channel) },
+                            onPlay = { onOpenVodChannel(item.channel) },
                             onToggleFavorite = { onToggleFavorite(item.channel) },
                             onShowInfo = { onShowChannelInfo(item) }
                         )
@@ -364,15 +351,6 @@ fun MoviesAndSeriesScreen(
             },
             onToggleEnabled = onToggleAddonEnabled,
             onDelete = onDeleteAddon
-        )
-    }
-
-    if (uiState.addonSelection.selectedMedia != null) {
-        AddonMediaDetailSheet(
-            selection = uiState.addonSelection,
-            onDismiss = onDismissAddonSelection,
-            onSelectEpisode = onSelectEpisode,
-            onPlayStream = onPlayAddonStream
         )
     }
 }
@@ -472,7 +450,7 @@ fun AddAddonDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "Selecciona el tipo e ingresa la URL del manifiesto (manifest.json).",
+                    text = "Selecciona el tipo e ingresa la URL del manifiesto (manifest.json, https://, stremio:// o nuvio://).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -627,169 +605,6 @@ private fun ManageAddonsBottomSheet(
                                     contentDescription = stringResource(R.string.action_delete),
                                     tint = CrimsonRed
                                 )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AddonMediaDetailSheet(
-    selection: AddonSelectionState,
-    onDismiss: () -> Unit,
-    onSelectEpisode: (AddonMediaItem, AddonEpisode) -> Unit,
-    onPlayStream: (AddonMediaItem, AddonStreamOption) -> Unit
-) {
-    val media = selection.selectedMedia ?: return
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MidnightNavy
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = media.title,
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            if (media.description.isNotBlank()) {
-                Text(
-                    text = media.description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            HorizontalDivider(color = NavyOutline)
-
-            if (selection.isLoading) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 16.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(color = ElectricBlue, modifier = Modifier.size(24.dp))
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text("Buscando fuentes en tus addons...")
-                }
-            } else if (selection.errorMessage != null) {
-                Text(
-                    text = selection.errorMessage,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = CrimsonRed
-                )
-            }
-
-            if (selection.streams.isNotEmpty()) {
-                Text(
-                    text = "Fuentes disponibles (${selection.streams.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = ElectricBlue
-                )
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.height(260.dp)
-                ) {
-                    items(selection.streams) { stream ->
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable { onPlayStream(media, stream) },
-                            color = ElevatedNavy,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, NavyOutline)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = stream.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = stream.subtitleInfo,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Icon(
-                                    imageVector = Icons.Filled.PlayArrow,
-                                    contentDescription = "Reproducir",
-                                    tint = ElectricBlue,
-                                    modifier = Modifier.size(26.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            } else if (selection.episodes.isNotEmpty()) {
-                Text(
-                    text = "Episodios (${selection.episodes.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = ElectricBlue
-                )
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.height(260.dp)
-                ) {
-                    items(selection.episodes, key = { it.id }) { ep ->
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onSelectEpisode(media, ep) },
-                            color = ElevatedNavy,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, NavyOutline)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "T${ep.season}:E${ep.episode}",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = ElectricBlue
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = ep.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (ep.overview.isNotBlank()) {
-                                        Text(
-                                            text = ep.overview,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
                             }
                         }
                     }

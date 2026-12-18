@@ -47,6 +47,15 @@ data class AddonEpisode(
     val thumbnailUrl: String
 )
 
+data class AddonMetaDetail(
+    val description: String = "",
+    val backgroundUrl: String = "",
+    val posterUrl: String = "",
+    val releaseInfo: String = "",
+    val genres: List<String> = emptyList(),
+    val episodes: List<AddonEpisode> = emptyList()
+)
+
 data class AddonSubtitleTrack(
     val url: String,
     val lang: String,
@@ -59,5 +68,23 @@ data class AddonStreamOption(
     val streamUrl: String,
     val headers: Map<String, String>,
     val addonName: String,
-    val externalSubtitles: List<AddonSubtitleTrack> = emptyList()
+    val externalSubtitles: List<AddonSubtitleTrack> = emptyList(),
+    val qualityTag: String = "",
+    val languageHint: String = ""
+)
+
+data class AddonStreamsFetchResult(
+    val streams: List<AddonStreamOption>,
+    val torrentOnlyCount: Int = 0
+)
+
+data class VodSourceOption(
+    val id: String,
+    val title: String,
+    val details: String,
+    val streamUrl: String,
+    val headers: Map<String, String>,
+    val sourceBadge: String,
+    val externalSubtitles: List<AddonSubtitleTrack> = emptyList(),
+    val isFromM3u: Boolean = false
 )

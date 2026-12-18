@@ -3,7 +3,9 @@ package com.example.parser
 import com.example.model.AddonCatalogSpec
 import com.example.model.AddonEpisode
 import com.example.model.AddonMediaItem
+import com.example.model.AddonMetaDetail
 import com.example.model.AddonStreamOption
+import com.example.model.AddonStreamsFetchResult
 import com.example.model.AddonSubtitleTrack
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -25,7 +27,58 @@ data class ParsedAddonManifest(
     val catalogs: List<AddonCatalogSpec>
 )
 
+data class CleanedVodTitle(
+    val title: String,
+    val year: String?,
+    val season: Int?,
+    val episode: Int?
+)
+
+object M3uTitleCleaner {
+    private val bracketTagRegex = Regex("""\[[^\]]*\]|\((?!\d{4}\))[^)]*\)""")
+    private val yearRegex = Regex("""\b(19\d{2}|20\d{2})\b""")
+    private val seasonEpRegex = Regex("""(?i)\bS(\d{1,2})\s*[-_.]?\s*E(\d{1,3})\b|\b(\d{1,2})x(\d{1,3})\b""")
+    private val prefixRegex = Regex("""^(?:[A-Z]{2,5}\s*[|:\-]\s*)+""")
+    private val qualityNoiseRegex = Regex("""(?i)\b(4K|UHD|FHD|HD|SD|1080p|720p|2160p|HEVC|H\.?264|H\.?265|x264|x265|LAT|LATINO|CAST|CASTELLANO|ESP|ESPAÑOL|ENG|SUB|SUBTITULADA|DUAL|BLURAY|WEBRIP|WEB-DL)\b""")
+    private val extensionRegex = Regex("""(?i)\.(mp4|mkv|avi|mov|m3u8|ts|flv|webm)$""")
+
+    fun clean(rawTitle: String): CleanedVodTitle {
+        var working = rawTitle.trim()
+        working = extensionRegex.replace(working, "")
+
+        val seMatch = seasonEpRegex.find(working)
+        val season = seMatch?.let { (it.groupValues[1].ifBlank { it.groupValues[3] }).toIntOrNull() }
+        val episode = seMatch?.let { (it.groupValues[2].ifBlank { it.groupValues[4] }).toIntOrNull() }
+        if (seMatch != null) {
+            working = working.substring(0, seMatch.range.first).trim()
+        }
+
+        working = prefixRegex.replace(working, "")
+        working = bracketTagRegex.replace(working, " ")
+
+        val yearMatch = yearRegex.find(working)
+        val year = yearMatch?.groupValues?.getOrNull(1)
+        working = yearRegex.replace(working, " ")
+        working = qualityNoiseRegex.replace(working, " ")
+        working = working.replace(Regex("""[._|]+"""), " ")
+        working = working.replace(Regex("""\s*-\s*$"""), "")
+        working = working.replace(Regex("""\s{2,}"""), " ").trim(' ', '-', ':', '(', ')')
+
+        val finalTitle = if (working.length >= 2) working else rawTitle.trim()
+        return CleanedVodTitle(
+            title = finalTitle,
+            year = year,
+            season = season,
+            episode = episode
+        )
+    }
+}
+
 class StremioAddonClient(private val okHttpClient: OkHttpClient) {
+
+    companion object {
+        const val CINEMETA_BASE_URL = "https://v3-cinemeta.strem.io"
+    }
 
     fun normalizeManifestUrl(rawInput: String): String {
         var trimmed = rawInput.trim()
@@ -36,7 +89,7 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
             trimmed = "https://" + trimmed.removePrefix("nuvio://")
         }
         require(trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
-            "La URL del addon debe comenzar con https://, http:// o stremio://"
+            "La URL del addon debe comenzar con https://, http://, stremio:// o nuvio://"
         }
         return if (trimmed.endsWith("manifest.json", ignoreCase = true) || trimmed.contains("manifest.json?", ignoreCase = true)) {
             trimmed
@@ -155,54 +208,102 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
         return list
     }
 
-    fun fetchSeriesEpisodes(baseUrl: String, type: String, mediaId: String): List<AddonEpisode> {
+    fun fetchMetaDetail(baseUrl: String, type: String, mediaId: String): AddonMetaDetail {
         val cleanBase = baseUrl.trimEnd('/')
         val url = "$cleanBase/meta/${encodeSegment(type)}/${encodeSegment(mediaId)}.json"
         val jsonStr = executeGet(url)
         val obj = JSONObject(jsonStr)
-        val meta = obj.optJSONObject("meta") ?: return emptyList()
-        val videos = meta.optJSONArray("videos") ?: return emptyList()
-        val episodes = ArrayList<AddonEpisode>(videos.length())
-        for (i in 0 until videos.length()) {
-            val ep = videos.optJSONObject(i) ?: continue
-            val id = ep.optString("id").ifBlank { continue }
-            val season = ep.optInt("season", 1)
-            val number = ep.optInt("episode", ep.optInt("number", i + 1))
-            val title = ep.optString("title", ep.optString("name", "Episodio $number"))
-            val overview = ep.optString("overview", "")
-            val thumb = ep.optString("thumbnail", "")
-            episodes.add(
-                AddonEpisode(
-                    id = id,
-                    season = season,
-                    episode = number,
-                    title = title,
-                    overview = overview,
-                    thumbnailUrl = thumb
-                )
-            )
+        val meta = obj.optJSONObject("meta") ?: return AddonMetaDetail()
+
+        val description = meta.optString("description", "")
+        val poster = meta.optString("poster", "")
+        val background = meta.optString("background", poster)
+        val release = meta.optString("releaseInfo", meta.optString("year", ""))
+
+        val genres = mutableListOf<String>()
+        meta.optJSONArray("genres")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val g = arr.optString(i).trim()
+                if (g.isNotEmpty()) genres.add(g)
+            }
         }
-        return episodes.sortedWith(compareBy<AddonEpisode> { it.season }.thenBy { it.episode })
+
+        val episodes = mutableListOf<AddonEpisode>()
+        meta.optJSONArray("videos")?.let { videos ->
+            for (i in 0 until videos.length()) {
+                val ep = videos.optJSONObject(i) ?: continue
+                val id = ep.optString("id").ifBlank { continue }
+                val season = ep.optInt("season", 1)
+                val number = ep.optInt("episode", ep.optInt("number", i + 1))
+                val title = ep.optString("title", ep.optString("name", "Episodio $number"))
+                val overview = ep.optString("overview", "")
+                val thumb = ep.optString("thumbnail", "")
+                episodes.add(
+                    AddonEpisode(
+                        id = id,
+                        season = season,
+                        episode = number,
+                        title = title,
+                        overview = overview,
+                        thumbnailUrl = thumb
+                    )
+                )
+            }
+        }
+
+        return AddonMetaDetail(
+            description = description,
+            backgroundUrl = background,
+            posterUrl = poster,
+            releaseInfo = release,
+            genres = genres,
+            episodes = episodes.sortedWith(compareBy<AddonEpisode> { it.season }.thenBy { it.episode })
+        )
     }
 
-    fun fetchStreams(baseUrl: String, addonName: String, type: String, mediaId: String): List<AddonStreamOption> {
+    fun fetchStreams(baseUrl: String, addonName: String, type: String, mediaId: String): AddonStreamsFetchResult {
         val cleanBase = baseUrl.trimEnd('/')
         val url = "$cleanBase/stream/${encodeSegment(type)}/${encodeSegment(mediaId)}.json"
         val jsonStr = executeGet(url)
         val obj = JSONObject(jsonStr)
-        val streams = obj.optJSONArray("streams") ?: return emptyList()
+        val streams = obj.optJSONArray("streams") ?: return AddonStreamsFetchResult(emptyList(), 0)
         val results = mutableListOf<AddonStreamOption>()
+        var torrentOnlyCount = 0
 
         for (i in 0 until streams.length()) {
             val s = streams.optJSONObject(i) ?: continue
-            val streamUrl = s.optString("url").trim()
+            var streamUrl = s.optString("url").trim()
+            if (streamUrl.isBlank()) {
+                val sourcesArr = s.optJSONArray("sources")
+                if (sourcesArr != null && sourcesArr.length() > 0) {
+                    for (j in 0 until sourcesArr.length()) {
+                        val candidate = sourcesArr.optString(j).trim()
+                        if (candidate.startsWith("http://", true) || candidate.startsWith("https://", true)) {
+                            streamUrl = candidate
+                            break
+                        }
+                    }
+                }
+            }
+
             if (!streamUrl.startsWith("http://", true) && !streamUrl.startsWith("https://", true)) {
+                if (s.optString("infoHash").isNotBlank()) {
+                    torrentOnlyCount++
+                }
                 continue
             }
+
             val namePart = s.optString("name", addonName).trim()
             val titlePart = s.optString("title", s.optString("description", "")).trim()
+            val combinedText = "$namePart $titlePart"
 
-            val headers = mutableMapOf<String, String>()
+            val headers = LinkedHashMap<String, String>()
+            s.optJSONObject("headers")?.let { directHeaders ->
+                directHeaders.keys().forEach { key ->
+                    val valStr = directHeaders.optString(key)
+                    if (valStr.isNotBlank()) headers[key] = valStr
+                }
+            }
             s.optJSONObject("behaviorHints")
                 ?.optJSONObject("proxyHeaders")
                 ?.optJSONObject("request")
@@ -221,11 +322,13 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
                     streamUrl = streamUrl,
                     headers = headers,
                     addonName = addonName,
-                    externalSubtitles = subs
+                    externalSubtitles = subs,
+                    qualityTag = detectQualityTag(combinedText),
+                    languageHint = detectLanguageHint(combinedText)
                 )
             )
         }
-        return results
+        return AddonStreamsFetchResult(streams = results, torrentOnlyCount = torrentOnlyCount)
     }
 
     fun fetchSubtitles(baseUrl: String, type: String, mediaId: String): List<AddonSubtitleTrack> {
@@ -250,6 +353,27 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
         return list
     }
 
+    private fun detectQualityTag(text: String): String {
+        val lower = text.lowercase()
+        return when {
+            lower.contains("2160") || lower.contains("4k") -> "4K"
+            lower.contains("1080") -> "1080p"
+            lower.contains("720") -> "720p"
+            lower.contains("480") -> "480p"
+            else -> ""
+        }
+    }
+
+    private fun detectLanguageHint(text: String): String {
+        val lower = text.lowercase()
+        return when {
+            lower.contains("latino") || lower.contains("lat") || lower.contains("español") || lower.contains("castellano") -> "Español"
+            lower.contains("dual") || lower.contains("multi") -> "Dual Audio"
+            lower.contains("eng") || lower.contains("english") || lower.contains("inglés") -> "Inglés"
+            else -> ""
+        }
+    }
+
     private fun formatSubtitleLangLabel(lang: String): String {
         return when (lang.lowercase()) {
             "es", "spa", "lat", "es-419", "es-mx", "es-es" -> "Español ($lang)"
@@ -263,7 +387,7 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
-            .header("User-Agent", "VortexTV/1.0 (Android)")
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
             .build()
         okHttpClient.newCall(req).execute().use { response ->
             if (!response.isSuccessful) {

@@ -102,6 +102,7 @@ import com.example.ui.screens.MoviesAndSeriesScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.PlaylistsScreen
 import com.example.ui.screens.SearchScreen
+import com.example.ui.screens.VodDetailScreen
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.HighlightNavy
@@ -204,7 +205,22 @@ fun VortexTvApp(
         }
     }
 
+    fun openChannelOrVod(channel: com.example.model.Channel) {
+        if (viewModel.isVodChannel(channel)) {
+            viewModel.openVodFromChannel(channel) {
+                navController.navigate(AppDestination.VOD_DETAIL.route) {
+                    launchSingleTop = true
+                }
+            }
+        } else {
+            viewModel.playChannel(channel) {
+                navigateTo(AppDestination.PLAYER)
+            }
+        }
+    }
+
     val isPlayerFullscreen = currentRoute == AppDestination.PLAYER.route && playerState.isFullscreen
+    val isImmersiveRoute = currentRoute == AppDestination.PLAYER.route || currentRoute == AppDestination.VOD_DETAIL.route
     val currentTitle = AppDestination.entries.firstOrNull { it.route == currentRoute }?.label ?: "VortexTV"
     val moviesSeriesTotal = (uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0) +
         (uiState.categoryCounts[StreamCategory.SERIES] ?: 0)
@@ -324,7 +340,7 @@ fun VortexTvApp(
             contentWindowInsets = if (isPlayerFullscreen) WindowInsets(0) else WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             topBar = {
-                if (!isPlayerFullscreen && currentRoute != AppDestination.PLAYER.route) {
+                if (!isPlayerFullscreen && !isImmersiveRoute) {
                     CenterAlignedTopAppBar(
                         title = {
                             Text(
@@ -425,11 +441,7 @@ fun VortexTvApp(
                         HomeScreen(
                             uiState = uiState,
                             activeChannelId = playerState.activeChannel?.id,
-                            onPlayChannel = { channel ->
-                                viewModel.playChannel(channel) {
-                                    navigateTo(AppDestination.PLAYER)
-                                }
-                            },
+                            onPlayChannel = { channel -> openChannelOrVod(channel) },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onShowChannelInfo = viewModel::showChannelInfo,
                             onOpenCategory = { category ->
@@ -460,11 +472,7 @@ fun VortexTvApp(
                             activeChannelId = playerState.activeChannel?.id,
                             onSelectCategory = viewModel::selectCategory,
                             onLoadMore = viewModel::loadMoreLiveChannels,
-                            onPlayChannel = { channel ->
-                                viewModel.playChannel(channel) {
-                                    navigateTo(AppDestination.PLAYER)
-                                }
-                            },
+                            onPlayChannel = { channel -> openChannelOrVod(channel) },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onShowChannelInfo = viewModel::showChannelInfo,
                             onOpenPlaylists = { navigateTo(AppDestination.PLAYLISTS) }
@@ -478,9 +486,11 @@ fun VortexTvApp(
                             onSelectFilter = viewModel::selectMoviesSeriesFilter,
                             onQueryChange = viewModel::updateMoviesSeriesQuery,
                             onLoadMoreVod = viewModel::loadMoreMoviesSeries,
-                            onPlayChannel = { channel ->
-                                viewModel.playChannel(channel) {
-                                    navigateTo(AppDestination.PLAYER)
+                            onOpenVodChannel = { channel ->
+                                viewModel.openVodFromChannel(channel) {
+                                    navController.navigate(AppDestination.VOD_DETAIL.route) {
+                                        launchSingleTop = true
+                                    }
                                 }
                             },
                             onToggleFavorite = viewModel::toggleFavorite,
@@ -489,14 +499,31 @@ fun VortexTvApp(
                             onToggleAddonEnabled = viewModel::toggleAddonEnabled,
                             onDeleteAddon = viewModel::deleteAddon,
                             onRefreshAddons = { viewModel.refreshAddonCatalogs() },
-                            onOpenAddonMedia = viewModel::openAddonMedia,
-                            onSelectEpisode = viewModel::loadEpisodeStreams,
-                            onPlayAddonStream = { media, stream ->
-                                viewModel.playAddonStream(media, stream) {
+                            onOpenAddonMedia = { media ->
+                                viewModel.openVodFromAddon(media) {
+                                    navController.navigate(AppDestination.VOD_DETAIL.route) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    composable(AppDestination.VOD_DETAIL.route) {
+                        VodDetailScreen(
+                            vodState = uiState.vodDetail,
+                            addons = uiState.addons,
+                            onBack = { navController.popBackStack() },
+                            onToggleFavorite = viewModel::toggleFavorite,
+                            onSelectSeason = viewModel::selectVodSeason,
+                            onSelectEpisode = viewModel::loadVodEpisodeStreams,
+                            onPlaySource = { source ->
+                                viewModel.playVodSource(source) {
                                     navigateTo(AppDestination.PLAYER)
                                 }
                             },
-                            onDismissAddonSelection = viewModel::dismissAddonSelection
+                            onRefreshStreams = viewModel::refreshVodAddonStreams,
+                            onInstallAddon = viewModel::installAddon
                         )
                     }
 
@@ -518,11 +545,7 @@ fun VortexTvApp(
                         FavoritesScreen(
                             uiState = uiState,
                             activeChannelId = playerState.activeChannel?.id,
-                            onPlayChannel = { channel ->
-                                viewModel.playChannel(channel) {
-                                    navigateTo(AppDestination.PLAYER)
-                                }
-                            },
+                            onPlayChannel = { channel -> openChannelOrVod(channel) },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onShowChannelInfo = viewModel::showChannelInfo
                         )
@@ -556,11 +579,7 @@ fun VortexTvApp(
                         HistoryScreen(
                             uiState = uiState,
                             activeChannelId = playerState.activeChannel?.id,
-                            onPlayChannel = { channel ->
-                                viewModel.playChannel(channel) {
-                                    navigateTo(AppDestination.PLAYER)
-                                }
-                            },
+                            onPlayChannel = { channel -> openChannelOrVod(channel) },
                             onClearHistory = viewModel::clearHistory
                         )
                     }
@@ -571,11 +590,7 @@ fun VortexTvApp(
                             activeChannelId = playerState.activeChannel?.id,
                             onQueryChange = viewModel::updateSearchQuery,
                             onLoadMore = viewModel::loadMoreSearchResults,
-                            onPlayChannel = { channel ->
-                                viewModel.playChannel(channel) {
-                                    navigateTo(AppDestination.PLAYER)
-                                }
-                            },
+                            onPlayChannel = { channel -> openChannelOrVod(channel) },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onShowChannelInfo = viewModel::showChannelInfo
                         )
@@ -588,11 +603,11 @@ fun VortexTvApp(
                             quickSwitcherChannels = uiState.quickSwitcherChannels,
                             isWideLayout = isWideLayout,
                             onBack = { navController.popBackStack() },
-                            onPlayChannel = { channel ->
-                                viewModel.playChannel(channel)
-                            },
+                            onPlayChannel = { channel -> viewModel.playChannel(channel) },
                             onToggleFavorite = viewModel::toggleFavorite,
-                            onShowChannelInfo = viewModel::showChannelInfo
+                            onShowChannelInfo = viewModel::showChannelInfo,
+                            onSwitchVodSource = viewModel::switchVodSourceInPlayer,
+                            onSelectVodEpisode = viewModel::playVodEpisodeInPlayer
                         )
                     }
                 }
@@ -604,11 +619,7 @@ fun VortexTvApp(
         ChannelInfoBottomSheet(
             item = info,
             onDismiss = { viewModel.showChannelInfo(null) },
-            onPlay = {
-                viewModel.playChannel(info.channel) {
-                    navigateTo(AppDestination.PLAYER)
-                }
-            },
+            onPlay = { openChannelOrVod(info.channel) },
             onToggleFavorite = { viewModel.toggleFavorite(info.channel) }
         )
     }

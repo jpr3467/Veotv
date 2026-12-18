@@ -109,4 +109,17 @@ class M3uAndSecurityTest {
             client.normalizeManifestUrl("https://addons.example.com/custom/")
         )
     }
+
+    @Test
+    fun `cleans m3u movie and series titles for addon lookup`() {
+        val movie = com.example.parser.M3uTitleCleaner.clean("LAT | Deadpool & Wolverine (2024) [4K] [DUAL].mp4")
+        assertEquals("Deadpool & Wolverine", movie.title)
+        assertEquals("2024", movie.year)
+        assertEquals(null, movie.season)
+
+        val episode = com.example.parser.M3uTitleCleaner.clean("Breaking Bad S02E05 [1080p]")
+        assertEquals("Breaking Bad", episode.title)
+        assertEquals(2, episode.season)
+        assertEquals(5, episode.episode)
+    }
 }
