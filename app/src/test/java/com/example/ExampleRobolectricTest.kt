@@ -179,4 +179,54 @@ class ExampleRobolectricTest {
         assertTrue(torrent.magnetUri.contains("tracker.opentrackr.org"))
         assertEquals("4K", torrent.qualityTag)
     }
+
+    @Test
+    fun `stremio client deduplicates duplicate episodes in meta detail`() {
+        val metaPayload = """
+            {
+              "meta": {
+                "id": "tt0903747",
+                "type": "series",
+                "name": "Breaking Bad",
+                "videos": [
+                  { "id": "tt0903747:1:1", "title": "Pilot", "season": 1, "episode": 1 },
+                  { "id": "tt0903747:1:1", "title": "Pilot Duplicate", "season": 1, "episode": 1 },
+                  { "id": "tt0903747:1:2", "title": "Cat's in the Bag", "season": 1, "episode": 2 }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val fakeClient = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        okhttp3.ResponseBody.Companion.run {
+                            metaPayload.toResponseBody(
+                                okhttp3.MediaType.Companion.run {
+                                    "application/json".toMediaType()
+                                }
+                            )
+                        }
+                    )
+                    .build()
+            }
+            .build()
+
+        val client = com.example.parser.StremioAddonClient(fakeClient)
+        val detail = client.fetchMetaDetail(
+            baseUrl = "https://v3-cinemeta.strem.io",
+            type = "series",
+            mediaId = "tt0903747"
+        )
+        assertNotNull(detail)
+        assertEquals(2, detail.episodes.size)
+        assertEquals(1, detail.episodes.first().episode)
+        assertEquals(2, detail.episodes.last().episode)
+    }
 }
+

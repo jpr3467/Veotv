@@ -202,4 +202,93 @@ class M3uAndSecurityTest {
             torrServerUrl
         )
     }
+
+    @Test
+    fun `sanitizes http headers and validates playable stream urls`() {
+        val rawHeaders = linkedMapOf(
+            "User-Agent" to "VortexTV/1.0\r\nInjected: bad",
+            "Referer" to "https://example.com/áéí/page",
+            "Bad Header" to "should-drop",
+            "Empty" to "\r\n",
+            "X-Valid" to "ok-value"
+        )
+        val clean = com.example.player.HttpHeaderSanitizer.sanitizeHeaders(rawHeaders)
+        assertFalse(clean.containsKey("Bad Header"))
+        assertFalse(clean.containsKey("Empty"))
+        assertEquals("VortexTV/1.0Injected: bad", clean["User-Agent"])
+        assertEquals("https://example.com//page", clean["Referer"])
+        assertEquals("ok-value", clean["X-Valid"])
+
+        assertTrue(com.example.player.HttpHeaderSanitizer.isPlayableStreamUrl("https://cdn.example.com/movie.mp4"))
+        assertTrue(com.example.player.HttpHeaderSanitizer.isPlayableStreamUrl("http://192.168.1.10:8090/stream/1"))
+        assertFalse(com.example.player.HttpHeaderSanitizer.isPlayableStreamUrl("magnet:?xt=urn:btih:abc"))
+        assertFalse(com.example.player.HttpHeaderSanitizer.isPlayableStreamUrl("   "))
+
+        assertEquals(
+            "https://cdn.example.com/My%20Movie.mp4",
+            com.example.player.HttpHeaderSanitizer.normalizeStreamUrl("  https://cdn.example.com/My Movie.mp4\r\n ")
+        )
+    }
+
+    @Test
+    fun `selects adaptive 4k buffer profiles, containers, and resolution labels`() {
+        val lowRam = com.example.player.PlaybackProfileSelector.selectBufferProfile(
+            memoryClassMb = 128,
+            isLowRamDevice = true,
+            isTvDevice = true
+        )
+        assertEquals(48 * 1024 * 1024, lowRam.targetBufferBytes)
+        assertFalse(lowRam.enableTunneling)
+
+        val midTv = com.example.player.PlaybackProfileSelector.selectBufferProfile(
+            memoryClassMb = 256,
+            isLowRamDevice = false,
+            isTvDevice = true
+        )
+        assertEquals(96 * 1024 * 1024, midTv.targetBufferBytes)
+        assertTrue(midTv.enableTunneling)
+
+        val highPhone = com.example.player.PlaybackProfileSelector.selectBufferProfile(
+            memoryClassMb = 512,
+            isLowRamDevice = false,
+            isTvDevice = false
+        )
+        assertEquals(128 * 1024 * 1024, highPhone.targetBufferBytes)
+        assertFalse(highPhone.enableTunneling)
+
+        assertEquals(
+            com.example.player.StreamContainerHint.HLS,
+            com.example.player.PlaybackProfileSelector.detectContainer(
+                "https://cdn.example.com/live/master.m3u8?token=1",
+                "/live/master.m3u8",
+                forceHls = false
+            )
+        )
+        assertEquals(
+            com.example.player.StreamContainerHint.DASH,
+            com.example.player.PlaybackProfileSelector.detectContainer(
+                "https://cdn.example.com/4k/manifest.mpd",
+                "/4k/manifest.mpd",
+                forceHls = false
+            )
+        )
+        assertEquals(
+            com.example.player.StreamContainerHint.PROGRESSIVE,
+            com.example.player.PlaybackProfileSelector.detectContainer(
+                "https://cdn.example.com/movies/film_4k.mkv",
+                "/movies/film_4k.mkv",
+                forceHls = false
+            )
+        )
+
+        assertTrue(com.example.player.PlaybackProfileSelector.is4kVideo(3840, 2160))
+        assertFalse(com.example.player.PlaybackProfileSelector.is4kVideo(1920, 1080))
+        assertEquals("4K UHD", com.example.player.PlaybackProfileSelector.formatVideoResolutionLabel(3840, 1600))
+        assertEquals("1440p QHD", com.example.player.PlaybackProfileSelector.formatVideoResolutionLabel(2560, 1440))
+        assertEquals("1080p FHD", com.example.player.PlaybackProfileSelector.formatVideoResolutionLabel(1920, 1080))
+        assertEquals("720p HD", com.example.player.PlaybackProfileSelector.formatVideoResolutionLabel(1280, 720))
+        assertEquals(null, com.example.player.PlaybackProfileSelector.formatVideoResolutionLabel(0, 0))
+    }
 }
+
+

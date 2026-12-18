@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -486,7 +487,10 @@ fun VodDetailScreen(
                 }
             }
 
-            items(seasonEpisodes, key = { it.id }) { ep ->
+            itemsIndexed(
+                items = seasonEpisodes,
+                key = { idx, ep -> "ep_${idx}_${ep.id}" }
+            ) { _, ep ->
                 val isSelected = vodState.selectedEpisode?.id == ep.id
                 Surface(
                     modifier = Modifier
@@ -649,7 +653,10 @@ fun VodDetailScreen(
             }
         }
 
-        items(vodState.sources, key = { it.id }) { source ->
+        itemsIndexed(
+            items = vodState.sources,
+            key = { idx, source -> "src_${idx}_${source.id}" }
+        ) { _, source ->
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()

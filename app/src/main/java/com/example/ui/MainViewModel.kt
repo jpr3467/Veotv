@@ -31,6 +31,7 @@ import com.example.parser.M3uTitleCleaner
 import com.example.player.PlayerUiState
 import com.example.player.VortexPlayerController
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -662,17 +663,25 @@ class MainViewModel(
 
     fun playChannel(channel: Channel, onOpenPlayer: () -> Unit = {}) {
         viewModelScope.launch {
-            val playable = repository.resolvePlayableStream(channel.id)
-            if (playable == null) {
-                _importFeedback.update {
-                    it.copy(errorMessage = "No se pudo descifrar la URL del canal seleccionado.")
+            try {
+                val playable = repository.resolvePlayableStream(channel.id)
+                if (playable == null) {
+                    _importFeedback.update {
+                        it.copy(errorMessage = "No se pudo descifrar la URL del canal seleccionado.")
+                    }
+                    return@launch
                 }
-                return@launch
+                val epg = if (playable.isVod) emptyList() else repository.getUpcomingEpgForChannel(channel)
+                playerController.playStream(playable, epg)
+                repository.recordWatchHistory(channel.id, channel.playlistId)
+                onOpenPlayer()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _importFeedback.update {
+                    it.copy(errorMessage = "No se pudo abrir el canal seleccionado.")
+                }
             }
-            val epg = if (playable.isVod) emptyList() else repository.getUpcomingEpgForChannel(channel)
-            playerController.playStream(playable, epg)
-            repository.recordWatchHistory(channel.id, channel.playlistId)
-            onOpenPlayer()
         }
     }
 
@@ -928,7 +937,7 @@ class MainViewModel(
         keepM3uSource: VodSourceOption?
     ) {
         val baseList = listOfNotNull(keepM3uSource)
-        if (uiState.value.addons.none { it.isEnabled }) {
+        if (repository.getSyncableAddons().none { it.isEnabled }) {
             _vodDetail.update {
                 it.copy(
                     sources = baseList,
@@ -1003,95 +1012,104 @@ class MainViewModel(
         val detail = _vodDetail.value
         val ep = detail.selectedEpisode
         viewModelScope.launch {
-            val resolvedSource = if (source.isTorrentP2P) {
-                val bridgeRes = repository.resolveTorrentSourceToHttp(source)
-                bridgeRes.getOrElse { err ->
-                    if (source.magnetUri.isNotBlank()) {
-                        onNeedsBridgeOrMagnet(source)
-                    } else {
-                        _importFeedback.update {
-                            it.copy(errorMessage = err.message ?: "Fuente P2P sin TorrServer o Debrid configurado.")
+            try {
+                val resolvedSource = if (source.isTorrentP2P) {
+                    val bridgeRes = repository.resolveTorrentSourceToHttp(source)
+                    bridgeRes.getOrElse { err ->
+                        if (source.magnetUri.isNotBlank()) {
+                            onNeedsBridgeOrMagnet(source)
+                        } else {
+                            _importFeedback.update {
+                                it.copy(errorMessage = err.message ?: "Fuente P2P sin TorrServer o Debrid configurado.")
+                            }
                         }
+                        return@launch
+                    }
+                } else {
+                    source
+                }
+
+                if (resolvedSource.streamUrl.isBlank()) {
+                    _importFeedback.update {
+                        it.copy(errorMessage = "Esta fuente no tiene una URL de video válida.")
                     }
                     return@launch
                 }
-            } else {
-                source
-            }
 
-            if (resolvedSource.streamUrl.isBlank()) {
-                _importFeedback.update {
-                    it.copy(errorMessage = "Esta fuente no tiene una URL de video válida.")
+                val epLabel = ep?.let { "T${it.season}:E${it.episode} • ${it.title}" }.orEmpty()
+                val channel = detail.m3uChannel ?: Channel(
+                    id = -(detail.addonMediaItem?.id ?: detail.title).hashCode().toLong().let { if (it == 0L) 1L else it },
+                    playlistId = -1L,
+                    name = detail.title,
+                    tvgId = detail.addonMediaItem?.id.orEmpty(),
+                    tvgName = detail.title,
+                    logoUrl = detail.posterUrl,
+                    rawGroupTitle = resolvedSource.sourceBadge,
+                    category = if (detail.mediaType == "series") StreamCategory.SERIES else StreamCategory.PELICULAS,
+                    maskedStreamUrl = resolvedSource.sourceBadge,
+                    language = "",
+                    country = "",
+                    isFavorite = false,
+                    isFeatured = false,
+                    sortOrder = 0
+                )
+
+                val mediaKey = buildVodMediaKey(
+                    mediaType = detail.mediaType,
+                    addonMediaId = detail.addonMediaItem?.id,
+                    title = detail.title,
+                    m3uChannelId = detail.m3uChannel?.id ?: 0L
+                )
+                val record = ActiveVodRecord(
+                    mediaKey = mediaKey,
+                    title = detail.title,
+                    mediaType = detail.mediaType,
+                    posterUrl = detail.posterUrl,
+                    backgroundUrl = detail.backgroundUrl,
+                    releaseInfo = detail.releaseInfo,
+                    description = detail.description,
+                    addonDbId = detail.addonMediaItem?.addonDbId ?: -1L,
+                    addonMediaId = detail.addonMediaItem?.id.orEmpty(),
+                    addonName = detail.addonMediaItem?.addonName.orEmpty(),
+                    m3uChannelId = detail.m3uChannel?.id ?: 0L,
+                    episode = ep,
+                    streamUrl = resolvedSource.streamUrl,
+                    sourceBadge = resolvedSource.sourceBadge
+                )
+                activeVodRecord = record
+
+                val playable = PlayableStream(
+                    channel = channel,
+                    streamUrl = resolvedSource.streamUrl,
+                    headers = resolvedSource.headers,
+                    externalSubtitles = resolvedSource.externalSubtitles,
+                    isVod = true,
+                    overview = ep?.overview?.ifBlank { detail.description } ?: detail.description,
+                    seasonEpisodeLabel = epLabel,
+                    sourceLabel = resolvedSource.sourceBadge
+                )
+
+                playerController.playStream(
+                    stream = playable,
+                    epgPrograms = emptyList(),
+                    vodSources = detail.sources,
+                    episodes = detail.episodes,
+                    activeEpisodeId = ep?.id,
+                    resumePositionMs = resumePositionMs
+                )
+
+                saveInitialVodHistoryRecord(record, resumePositionMs)
+                detail.m3uChannel?.let { m3u ->
+                    repository.recordWatchHistory(m3u.id, m3u.playlistId, resumePositionMs)
                 }
-                return@launch
+                onOpenPlayer()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _importFeedback.update {
+                    it.copy(errorMessage = "Ocurrió un problema al iniciar la reproducción. Prueba otra fuente.")
+                }
             }
-
-            val epLabel = ep?.let { "T${it.season}:E${it.episode} • ${it.title}" }.orEmpty()
-            val channel = detail.m3uChannel ?: Channel(
-                id = -(detail.addonMediaItem?.id ?: detail.title).hashCode().toLong().let { if (it == 0L) 1L else it },
-                playlistId = -1L,
-                name = detail.title,
-                tvgId = detail.addonMediaItem?.id.orEmpty(),
-                tvgName = detail.title,
-                logoUrl = detail.posterUrl,
-                rawGroupTitle = resolvedSource.sourceBadge,
-                category = if (detail.mediaType == "series") StreamCategory.SERIES else StreamCategory.PELICULAS,
-                maskedStreamUrl = resolvedSource.sourceBadge,
-                language = "",
-                country = "",
-                isFavorite = false,
-                isFeatured = false,
-                sortOrder = 0
-            )
-
-            val mediaKey = buildVodMediaKey(
-                mediaType = detail.mediaType,
-                addonMediaId = detail.addonMediaItem?.id,
-                title = detail.title,
-                m3uChannelId = detail.m3uChannel?.id ?: 0L
-            )
-            activeVodRecord = ActiveVodRecord(
-                mediaKey = mediaKey,
-                title = detail.title,
-                mediaType = detail.mediaType,
-                posterUrl = detail.posterUrl,
-                backgroundUrl = detail.backgroundUrl,
-                releaseInfo = detail.releaseInfo,
-                description = detail.description,
-                addonDbId = detail.addonMediaItem?.addonDbId ?: -1L,
-                addonMediaId = detail.addonMediaItem?.id.orEmpty(),
-                addonName = detail.addonMediaItem?.addonName.orEmpty(),
-                m3uChannelId = detail.m3uChannel?.id ?: 0L,
-                episode = ep,
-                streamUrl = resolvedSource.streamUrl,
-                sourceBadge = resolvedSource.sourceBadge
-            )
-
-            val playable = PlayableStream(
-                channel = channel,
-                streamUrl = resolvedSource.streamUrl,
-                headers = resolvedSource.headers,
-                externalSubtitles = resolvedSource.externalSubtitles,
-                isVod = true,
-                overview = ep?.overview?.ifBlank { detail.description } ?: detail.description,
-                seasonEpisodeLabel = epLabel,
-                sourceLabel = resolvedSource.sourceBadge
-            )
-
-            playerController.playStream(
-                stream = playable,
-                epgPrograms = emptyList(),
-                vodSources = detail.sources,
-                episodes = detail.episodes,
-                activeEpisodeId = ep?.id,
-                resumePositionMs = resumePositionMs
-            )
-
-            saveInitialVodHistoryRecord(activeVodRecord!!, resumePositionMs)
-            detail.m3uChannel?.let { m3u ->
-                repository.recordWatchHistory(m3u.id, m3u.playlistId, resumePositionMs)
-            }
-            onOpenPlayer()
         }
     }
 
@@ -1101,6 +1119,7 @@ class MainViewModel(
         onOpenPlayer: () -> Unit
     ) {
         viewModelScope.launch {
+            try {
             val m3uPlayable = if (progress.m3uChannelId > 0L) {
                 repository.resolvePlayableStream(progress.m3uChannelId)
             } else null
@@ -1261,6 +1280,13 @@ class MainViewModel(
                     it.copy(errorMessage = "Selecciona nuevamente una fuente para continuar \"${progress.title}\".")
                 }
             }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _importFeedback.update {
+                    it.copy(errorMessage = "No se pudo reanudar \"${progress.title}\". Selecciona una fuente.")
+                }
+            }
         }
     }
 
@@ -1269,38 +1295,46 @@ class MainViewModel(
         val channel = currentState.activeChannel ?: return
         val resumeMs = currentState.currentPositionMs
         viewModelScope.launch {
-            val resolvedSource = if (source.isTorrentP2P) {
-                repository.resolveTorrentSourceToHttp(source).getOrElse { err ->
-                    _importFeedback.update {
-                        it.copy(errorMessage = err.message ?: "No se pudo convertir la fuente P2P.")
+            try {
+                val resolvedSource = if (source.isTorrentP2P) {
+                    repository.resolveTorrentSourceToHttp(source).getOrElse { err ->
+                        _importFeedback.update {
+                            it.copy(errorMessage = err.message ?: "No se pudo convertir la fuente P2P.")
+                        }
+                        return@launch
                     }
-                    return@launch
-                }
-            } else source
+                } else source
 
-            if (resolvedSource.streamUrl.isBlank()) return@launch
-            activeVodRecord = activeVodRecord?.copy(
-                streamUrl = resolvedSource.streamUrl,
-                sourceBadge = resolvedSource.sourceBadge
-            )
-            val playable = PlayableStream(
-                channel = channel,
-                streamUrl = resolvedSource.streamUrl,
-                headers = resolvedSource.headers,
-                externalSubtitles = resolvedSource.externalSubtitles,
-                isVod = true,
-                overview = currentState.mediaOverview,
-                seasonEpisodeLabel = currentState.seasonEpisodeLabel,
-                sourceLabel = resolvedSource.sourceBadge
-            )
-            playerController.playStream(
-                stream = playable,
-                epgPrograms = emptyList(),
-                vodSources = currentState.vodSources,
-                episodes = currentState.episodes,
-                activeEpisodeId = currentState.activeEpisodeId,
-                resumePositionMs = resumeMs
-            )
+                if (resolvedSource.streamUrl.isBlank()) return@launch
+                activeVodRecord = activeVodRecord?.copy(
+                    streamUrl = resolvedSource.streamUrl,
+                    sourceBadge = resolvedSource.sourceBadge
+                )
+                val playable = PlayableStream(
+                    channel = channel,
+                    streamUrl = resolvedSource.streamUrl,
+                    headers = resolvedSource.headers,
+                    externalSubtitles = resolvedSource.externalSubtitles,
+                    isVod = true,
+                    overview = currentState.mediaOverview,
+                    seasonEpisodeLabel = currentState.seasonEpisodeLabel,
+                    sourceLabel = resolvedSource.sourceBadge
+                )
+                playerController.playStream(
+                    stream = playable,
+                    epgPrograms = emptyList(),
+                    vodSources = currentState.vodSources,
+                    episodes = currentState.episodes,
+                    activeEpisodeId = currentState.activeEpisodeId,
+                    resumePositionMs = resumeMs
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _importFeedback.update {
+                    it.copy(errorMessage = "No se pudo cambiar a esta fuente.")
+                }
+            }
         }
     }
 
@@ -1309,19 +1343,27 @@ class MainViewModel(
         _vodDetail.update { it.copy(selectedEpisode = episode, isLoadingStreams = true) }
         vodLoadJob?.cancel()
         vodLoadJob = viewModelScope.launch {
-            val m3uSource = detail.sources.firstOrNull { it.isFromM3u }
-            fetchAndMergeAddonStreams(
-                mediaType = "series",
-                targetId = episode.id,
-                keepM3uSource = m3uSource
-            )
-            val bestSource = _vodDetail.value.sources.firstOrNull { !it.isTorrentP2P }
-                ?: _vodDetail.value.sources.firstOrNull()
-            if (bestSource != null) {
-                playVodSource(bestSource, resumePositionMs = 0L) {}
-            } else {
+            try {
+                val m3uSource = detail.sources.firstOrNull { it.isFromM3u }
+                fetchAndMergeAddonStreams(
+                    mediaType = "series",
+                    targetId = episode.id,
+                    keepM3uSource = m3uSource
+                )
+                val bestSource = _vodDetail.value.sources.firstOrNull { !it.isTorrentP2P }
+                    ?: _vodDetail.value.sources.firstOrNull()
+                if (bestSource != null) {
+                    playVodSource(bestSource, resumePositionMs = 0L) {}
+                } else {
+                    _importFeedback.update {
+                        it.copy(errorMessage = "No se encontraron enlaces reproducibles para ${episode.title}.")
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
                 _importFeedback.update {
-                    it.copy(errorMessage = "No se encontraron enlaces reproducibles para ${episode.title}.")
+                    it.copy(errorMessage = "No se pudo cargar el episodio seleccionado.")
                 }
             }
         }

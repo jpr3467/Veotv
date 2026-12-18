@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -9,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -76,6 +80,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -95,6 +104,7 @@ import com.example.model.Channel
 import com.example.model.ChannelWithEpg
 import com.example.model.VodSourceOption
 import com.example.player.AudioLanguagePreference
+import com.example.player.PlaybackProfileSelector
 import com.example.player.PlayerUiState
 import com.example.player.VortexPlayerController
 import com.example.ui.components.ChannelListRowCard
@@ -139,24 +149,28 @@ fun PlayerScreen(
     }
 
     DisposableEffect(playerState.isFullscreen) {
-        val activity = context as? Activity
+        val activity = context.findActivity()
         if (activity != null) {
-            val window = activity.window
-            val controller = WindowCompat.getInsetsController(window, view)
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (playerState.isFullscreen) {
-                controller.hide(WindowInsetsCompat.Type.systemBars())
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            } else {
-                controller.show(WindowInsetsCompat.Type.systemBars())
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            runCatching {
+                val window = activity.window
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (playerState.isFullscreen) {
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
             }
         }
         onDispose {
-            val act = context as? Activity
+            val act = context.findActivity()
             if (act != null) {
-                WindowCompat.getInsetsController(act.window, view).show(WindowInsetsCompat.Type.systemBars())
-                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                runCatching {
+                    WindowCompat.getInsetsController(act.window, view).show(WindowInsetsCompat.Type.systemBars())
+                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
             }
         }
     }
@@ -289,7 +303,10 @@ fun PlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(quickSwitcherChannels, key = { it.channel.id }) { item ->
+                    itemsIndexed(
+                        items = quickSwitcherChannels,
+                        key = { idx, item -> "wide_ch_${idx}_${item.channel.id}" }
+                    ) { _, item ->
                         ChannelListRowCard(
                             item = item,
                             isActive = item.channel.id == activeChannel.id,
@@ -341,7 +358,10 @@ fun PlayerScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    items(playerState.upcomingPrograms.take(4), key = { it.id }) { prog ->
+                    itemsIndexed(
+                        items = playerState.upcomingPrograms.take(4),
+                        key = { idx, prog -> "epg_${idx}_${prog.id}" }
+                    ) { _, prog ->
                         Surface(
                             color = ElevatedNavy,
                             shape = RoundedCornerShape(12.dp),
@@ -386,7 +406,10 @@ fun PlayerScreen(
                         )
                     }
 
-                    items(quickSwitcherChannels, key = { it.channel.id }) { item ->
+                    itemsIndexed(
+                        items = quickSwitcherChannels,
+                        key = { idx, item -> "ch_${idx}_${item.channel.id}" }
+                    ) { _, item ->
                         ChannelListRowCard(
                             item = item,
                             isActive = item.channel.id == activeChannel.id,
@@ -426,6 +449,43 @@ private fun VideoStage(
     Box(
         modifier = modifier
             .background(Color.Black)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.MediaPlayPause -> {
+                        playerController.togglePlayPause()
+                        true
+                    }
+                    Key.MediaPlay -> {
+                        if (!playerState.isPlaying) playerController.togglePlayPause()
+                        true
+                    }
+                    Key.MediaPause -> {
+                        if (playerState.isPlaying) playerController.togglePlayPause()
+                        true
+                    }
+                    Key.MediaRewind -> {
+                        if (!playerState.isLiveStream) {
+                            playerController.seekTo(playerState.currentPositionMs - 10_000L)
+                            true
+                        } else false
+                    }
+                    Key.MediaFastForward -> {
+                        if (!playerState.isLiveStream) {
+                            playerController.seekTo(playerState.currentPositionMs + 10_000L)
+                            true
+                        } else false
+                    }
+                    Key.DirectionCenter, Key.Enter -> {
+                        if (!controlsVisible) {
+                            onToggleControls()
+                            true
+                        } else false
+                    }
+                    else -> false
+                }
+            }
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -437,18 +497,22 @@ private fun VideoStage(
                 PlayerView(ctx).apply {
                     useController = false
                     keepScreenOn = true
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    setKeepContentOnPlayerReset(true)
                     player = playerController.exoPlayer
                     resizeMode = playerState.resizeMode
                 }
             },
             update = { playerView ->
-                if (playerView.player !== playerController.exoPlayer) {
-                    playerView.player = playerController.exoPlayer
+                runCatching {
+                    if (playerView.player !== playerController.exoPlayer) {
+                        playerView.player = playerController.exoPlayer
+                    }
+                    playerView.resizeMode = playerState.resizeMode
                 }
-                playerView.resizeMode = playerState.resizeMode
             },
             onRelease = { playerView ->
-                playerView.player = null
+                runCatching { playerView.player = null }
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -509,15 +573,23 @@ private fun VideoStage(
                             if (playerState.isLiveStream) {
                                 LivePillBadge()
                             }
-                            if (playerState.videoHeight > 0) {
+                            PlaybackProfileSelector.formatVideoResolutionLabel(
+                                playerState.videoWidth,
+                                playerState.videoHeight
+                            )?.let { resLabel ->
+                                val is4k = PlaybackProfileSelector.is4kVideo(
+                                    playerState.videoWidth,
+                                    playerState.videoHeight
+                                )
                                 Surface(
-                                    color = ElectricBlue.copy(alpha = 0.25f),
+                                    color = if (is4k) ElectricBlue else ElectricBlue.copy(alpha = 0.25f),
                                     shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text(
-                                        text = "${playerState.videoHeight}p",
+                                        text = resLabel,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = ElectricBlue,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (is4k) ObsidianBlack else ElectricBlue,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
                                 }
@@ -665,19 +737,32 @@ private fun VideoStage(
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     if (!playerState.isLiveStream && playerState.durationMs > 0) {
+                        val safeDuration = playerState.durationMs.coerceAtLeast(1L)
+                        var scrubbingPositionMs by remember(playerState.activeStreamUrl) {
+                            mutableStateOf<Long?>(null)
+                        }
+                        val displayPositionMs = (scrubbingPositionMs ?: playerState.currentPositionMs)
+                            .coerceIn(0L, safeDuration)
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = formatDurationMs(playerState.currentPositionMs),
+                                text = formatDurationMs(displayPositionMs),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White
                             )
                             Slider(
-                                value = playerState.currentPositionMs.toFloat(),
-                                onValueChange = { playerController.seekTo(it.toLong()) },
-                                valueRange = 0f..playerState.durationMs.toFloat().coerceAtLeast(1f),
+                                value = displayPositionMs.toFloat().coerceIn(0f, safeDuration.toFloat()),
+                                onValueChange = { scrubbingPositionMs = it.toLong().coerceIn(0L, safeDuration) },
+                                onValueChangeFinished = {
+                                    val target = scrubbingPositionMs
+                                    scrubbingPositionMs = null
+                                    if (target != null) {
+                                        playerController.seekTo(target)
+                                    }
+                                },
+                                valueRange = 0f..safeDuration.toFloat(),
                                 colors = SliderDefaults.colors(
                                     thumbColor = ElectricBlue,
                                     activeTrackColor = ElectricBlue,
@@ -688,7 +773,7 @@ private fun VideoStage(
                                     .padding(horizontal = 8.dp)
                             )
                             Text(
-                                text = formatDurationMs(playerState.durationMs),
+                                text = formatDurationMs(safeDuration),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White
                             )
@@ -1084,3 +1169,10 @@ private fun formatDurationMs(ms: Long): String {
         String.format(Locale.US, "%02d:%02d", minutes, seconds)
     }
 }
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+

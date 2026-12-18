@@ -22,7 +22,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -368,11 +370,11 @@ fun MoviesAndSeriesScreen(
                         )
                     }
 
-                    items(
+                    itemsIndexed(
                         items = uiState.addonCatalogItems,
-                        key = { "addon_${it.type}_${it.id}" },
-                        contentType = { "addon_poster" }
-                    ) { media ->
+                        key = { idx, item -> "addon_${idx}_${item.type}_${item.id}" },
+                        contentType = { _, _ -> "addon_poster" }
+                    ) { _, media ->
                         AddonPosterCard(
                             media = media,
                             onClick = { onOpenAddonMedia(media) }
@@ -407,11 +409,11 @@ fun MoviesAndSeriesScreen(
                         )
                     }
 
-                    items(
+                    itemsIndexed(
                         items = uiState.moviesSeriesChannels,
-                        key = { "vod_${it.channel.id}" },
-                        contentType = { "vod_channel" }
-                    ) { item ->
+                        key = { idx, item -> "vod_${idx}_${item.channel.id}" },
+                        contentType = { _, _ -> "vod_channel" }
+                    ) { _, item ->
                         ChannelGridCard(
                             item = item,
                             isActive = item.channel.id == activeChannelId,
@@ -447,7 +449,10 @@ fun MoviesAndSeriesScreen(
                         )
                     }
 
-                    items(uiState.vodLiveQueryMatches, key = { "live_match_${it.channel.id}" }) { item ->
+                    itemsIndexed(
+                        items = uiState.vodLiveQueryMatches,
+                        key = { idx, item -> "live_match_${idx}_${item.channel.id}" }
+                    ) { _, item ->
                         ChannelGridCard(
                             item = item,
                             isActive = item.channel.id == activeChannelId,
@@ -533,14 +538,20 @@ private fun EditorialCarouselSection(
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            items(carousel.addonItems, key = { "${carousel.key}_ad_${it.type}_${it.id}" }) { media ->
+            itemsIndexed(
+                items = carousel.addonItems,
+                key = { idx, media -> "${carousel.key}_ad_${idx}_${media.type}_${media.id}" }
+            ) { _, media ->
                 AddonPosterCard(
                     media = media,
                     onClick = { onOpenAddonMedia(media) },
                     modifier = Modifier.width(138.dp)
                 )
             }
-            items(carousel.vodChannels, key = { "${carousel.key}_ch_${it.channel.id}" }) { item ->
+            itemsIndexed(
+                items = carousel.vodChannels,
+                key = { idx, item -> "${carousel.key}_ch_${idx}_${item.channel.id}" }
+            ) { _, item ->
                 val isMusic = carousel.key == "para_cantar" &&
                     item.channel.category != com.example.model.StreamCategory.PELICULAS &&
                     item.channel.category != com.example.model.StreamCategory.SERIES

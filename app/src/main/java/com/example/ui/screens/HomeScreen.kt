@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -187,11 +188,11 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(
+                        itemsIndexed(
                             items = uiState.featuredChannels,
-                            key = { it.channel.id },
-                            contentType = { "channel_card" }
-                        ) { item ->
+                            key = { idx, item -> "feat_${idx}_${item.channel.id}" },
+                            contentType = { _, _ -> "channel_card" }
+                        ) { _, item ->
                             ChannelGridCard(
                                 item = item,
                                 isActive = item.channel.id == activeChannelId,
@@ -249,11 +250,11 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(
+                        itemsIndexed(
                             items = uiState.watchHistory.take(10),
-                            key = { it.channel.id },
-                            contentType = { "recent_pill" }
-                        ) { historyItem ->
+                            key = { idx, item -> "hist_${idx}_${item.channel.id}" },
+                            contentType = { _, _ -> "recent_pill" }
+                        ) { _, historyItem ->
                             val channel = historyItem.channel
                             RecentChannelPill(
                                 channel = channel,
@@ -276,11 +277,11 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(
+                        itemsIndexed(
                             items = uiState.favoriteChannels,
-                            key = { it.channel.id },
-                            contentType = { "channel_card" }
-                        ) { item ->
+                            key = { idx, item -> "fav_${idx}_${item.channel.id}" },
+                            contentType = { _, _ -> "channel_card" }
+                        ) { _, item ->
                             ChannelGridCard(
                                 item = item,
                                 isActive = item.channel.id == activeChannelId,

@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -73,6 +75,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -91,8 +98,10 @@ import com.example.model.Channel
 import com.example.model.StreamCategory
 import com.example.model.VodSourceOption
 import com.example.player.AudioLanguagePreference
+import com.example.player.PlaybackProfileSelector
 import com.example.player.PlayerUiState
 import com.example.player.VortexPlayerController
+import com.example.ui.components.tvFocusOutline
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElevatedNavy
@@ -240,7 +249,10 @@ fun VodPlayerView(
                             color = ElectricBlue
                         )
                     }
-                    items(playerState.vodSources, key = { it.id }) { source ->
+                    itemsIndexed(
+                        items = playerState.vodSources,
+                        key = { idx, source -> "src_${idx}_${source.id}" }
+                    ) { _, source ->
                         val isActiveSource = source.streamUrl == playerState.activeStreamUrl
                         VodSourceSwitchCard(
                             source = source,
@@ -259,7 +271,10 @@ fun VodPlayerView(
                             color = Color.White
                         )
                     }
-                    items(playerState.episodes, key = { it.id }) { ep ->
+                    itemsIndexed(
+                        items = playerState.episodes,
+                        key = { idx, ep -> "ep_${idx}_${ep.id}" }
+                    ) { _, ep ->
                         val isCurrent = ep.id == playerState.activeEpisodeId
                         Surface(
                             modifier = Modifier
@@ -334,6 +349,57 @@ private fun CinemaVideoStage(
     Box(
         modifier = modifier
             .background(Color.Black)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.MediaPlayPause -> {
+                        playerController.togglePlayPause()
+                        true
+                    }
+                    Key.MediaPlay -> {
+                        if (!playerState.isPlaying) playerController.togglePlayPause()
+                        true
+                    }
+                    Key.MediaPause -> {
+                        if (playerState.isPlaying) playerController.togglePlayPause()
+                        true
+                    }
+                    Key.MediaRewind -> {
+                        playerController.seekTo(playerState.currentPositionMs - 10_000L)
+                        true
+                    }
+                    Key.MediaFastForward -> {
+                        playerController.seekTo(playerState.currentPositionMs + 10_000L)
+                        true
+                    }
+                    Key.DirectionCenter, Key.Enter -> {
+                        if (!controlsVisible) {
+                            onToggleControls()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Key.DirectionLeft -> {
+                        if (!controlsVisible && playerState.durationMs > 0L) {
+                            playerController.seekTo(playerState.currentPositionMs - 10_000L)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Key.DirectionRight -> {
+                        if (!controlsVisible && playerState.durationMs > 0L) {
+                            playerController.seekTo(playerState.currentPositionMs + 10_000L)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    else -> false
+                }
+            }
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -345,18 +411,22 @@ private fun CinemaVideoStage(
                 PlayerView(ctx).apply {
                     useController = false
                     keepScreenOn = true
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    setKeepContentOnPlayerReset(true)
                     player = playerController.exoPlayer
                     resizeMode = playerState.resizeMode
                 }
             },
             update = { playerView ->
-                if (playerView.player !== playerController.exoPlayer) {
-                    playerView.player = playerController.exoPlayer
+                runCatching {
+                    if (playerView.player !== playerController.exoPlayer) {
+                        playerView.player = playerController.exoPlayer
+                    }
+                    playerView.resizeMode = playerState.resizeMode
                 }
-                playerView.resizeMode = playerState.resizeMode
             },
             onRelease = { playerView ->
-                playerView.player = null
+                runCatching { playerView.player = null }
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -419,6 +489,27 @@ private fun CinemaVideoStage(
                                     color = ElectricBlue,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
+                            }
+                            PlaybackProfileSelector.formatVideoResolutionLabel(
+                                playerState.videoWidth,
+                                playerState.videoHeight
+                            )?.let { resLabel ->
+                                val is4k = PlaybackProfileSelector.is4kVideo(
+                                    playerState.videoWidth,
+                                    playerState.videoHeight
+                                )
+                                Surface(
+                                    color = if (is4k) ElectricBlue else ElectricBlue.copy(alpha = 0.22f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = resLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (is4k) ObsidianBlack else ElectricBlue,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                             val sub = playerState.seasonEpisodeLabel.ifBlank { playerState.sourceLabel }
                             if (sub.isNotBlank()) {
@@ -548,7 +639,9 @@ private fun CinemaVideoStage(
                                     onClick = { playerController.togglePlayPause() },
                                     shape = CircleShape,
                                     color = ElectricBlue,
-                                    modifier = Modifier.size(60.dp)
+                                    modifier = Modifier
+                                        .size(60.dp)
+                                        .tvFocusOutline(CircleShape)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
@@ -592,19 +685,32 @@ private fun CinemaVideoStage(
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     if (playerState.durationMs > 0L) {
+                        val safeDuration = playerState.durationMs.coerceAtLeast(1L)
+                        var scrubbingPositionMs by remember(playerState.activeStreamUrl) {
+                            mutableStateOf<Long?>(null)
+                        }
+                        val displayPositionMs = (scrubbingPositionMs ?: playerState.currentPositionMs)
+                            .coerceIn(0L, safeDuration)
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = formatVodTime(playerState.currentPositionMs),
+                                text = formatVodTime(displayPositionMs),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White
                             )
                             Slider(
-                                value = playerState.currentPositionMs.toFloat(),
-                                onValueChange = { playerController.seekTo(it.toLong()) },
-                                valueRange = 0f..playerState.durationMs.toFloat().coerceAtLeast(1f),
+                                value = displayPositionMs.toFloat().coerceIn(0f, safeDuration.toFloat()),
+                                onValueChange = { scrubbingPositionMs = it.toLong().coerceIn(0L, safeDuration) },
+                                onValueChangeFinished = {
+                                    val target = scrubbingPositionMs
+                                    scrubbingPositionMs = null
+                                    if (target != null) {
+                                        playerController.seekTo(target)
+                                    }
+                                },
+                                valueRange = 0f..safeDuration.toFloat(),
                                 colors = SliderDefaults.colors(
                                     thumbColor = ElectricBlue,
                                     activeTrackColor = ElectricBlue,
@@ -615,7 +721,7 @@ private fun CinemaVideoStage(
                                     .padding(horizontal = 8.dp)
                             )
                             Text(
-                                text = formatVodTime(playerState.durationMs),
+                                text = formatVodTime(safeDuration),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White
                             )
@@ -751,7 +857,10 @@ private fun CinemaMetadataCard(
                     val metaLine = listOfNotNull(
                         playerState.seasonEpisodeLabel.takeIf { it.isNotBlank() },
                         playerState.sourceLabel.takeIf { it.isNotBlank() },
-                        if (playerState.videoHeight > 0) "${playerState.videoHeight}p" else null
+                        PlaybackProfileSelector.formatVideoResolutionLabel(
+                            playerState.videoWidth,
+                            playerState.videoHeight
+                        )
                     ).joinToString(" • ")
                     if (metaLine.isNotBlank()) {
                         Text(
@@ -913,7 +1022,10 @@ private fun VodCinemaSidePanel(
                     color = ElectricBlue
                 )
             }
-            items(playerState.vodSources, key = { it.id }) { source ->
+            itemsIndexed(
+                items = playerState.vodSources,
+                key = { idx, source -> "side_src_${idx}_${source.id}" }
+            ) { _, source ->
                 VodSourceSwitchCard(
                     source = source,
                     isActive = source.streamUrl == playerState.activeStreamUrl,
@@ -929,7 +1041,10 @@ private fun VodCinemaSidePanel(
                     color = Color.White
                 )
             }
-            items(playerState.episodes, key = { it.id }) { ep ->
+            itemsIndexed(
+                items = playerState.episodes,
+                key = { idx, ep -> "side_ep_${idx}_${ep.id}" }
+            ) { _, ep ->
                 val isCurrent = ep.id == playerState.activeEpisodeId
                 Surface(
                     modifier = Modifier
@@ -1042,7 +1157,10 @@ private fun VodSourcesBottomSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.height(320.dp)
             ) {
-                items(sources, key = { it.id }) { source ->
+                itemsIndexed(
+                    items = sources,
+                    key = { idx, source -> "sheet_src_${idx}_${source.id}" }
+                ) { _, source ->
                     VodSourceSwitchCard(
                         source = source,
                         isActive = source.streamUrl == activeStreamUrl,

@@ -1,6 +1,9 @@
 package com.example.player
 
+import android.app.ActivityManager
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.Uri
 import androidx.annotation.OptIn
@@ -21,10 +24,15 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.example.data.repository.PlayableStream
 import com.example.model.AddonEpisode
@@ -33,6 +41,7 @@ import com.example.model.Channel
 import com.example.model.EpgProgram
 import com.example.model.StreamCategory
 import com.example.model.VodSourceOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,6 +52,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -93,19 +103,177 @@ data class PlayerUiState(
     val externalSubtitlesCount: Int = 0
 )
 
+/**
+ * Sanitizes HTTP headers so OkHttp never throws IllegalArgumentException on
+ * non-ASCII, newline, or control characters returned by third-party addons/M3U lists.
+ */
+object HttpHeaderSanitizer {
+    fun isValidHeaderName(name: String): Boolean {
+        if (name.isEmpty()) return false
+        return name.all { c -> c.code in 0x21..0x7E && c !in "()<>@,;:\\\"/[]?={} " }
+    }
+
+    fun sanitizeHeaderValue(value: String): String {
+        val sb = StringBuilder(value.length)
+        for (c in value) {
+            if (c == '\t' || c.code in 0x20..0x7E) {
+                sb.append(c)
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    fun sanitizeHeaders(raw: Map<String, String>): LinkedHashMap<String, String> {
+        val clean = LinkedHashMap<String, String>()
+        raw.forEach { (k, v) ->
+            val key = k.trim()
+            if (!isValidHeaderName(key)) return@forEach
+            val value = sanitizeHeaderValue(v)
+            if (value.isNotEmpty()) {
+                clean[key] = value
+            }
+        }
+        return clean
+    }
+
+    fun isPlayableStreamUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase(Locale.ROOT)
+        return lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("content://") ||
+            lower.startsWith("file://") ||
+            lower.startsWith("rtsp://") ||
+            lower.startsWith("rtmp://")
+    }
+
+    fun normalizeStreamUrl(rawUrl: String): String {
+        return rawUrl.trim()
+            .replace(" ", "%20")
+            .replace("\r", "")
+            .replace("\n", "")
+    }
+}
+
+data class AdaptiveBufferProfile(
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val bufferForPlaybackMs: Int,
+    val bufferForPlaybackAfterRebufferMs: Int,
+    val targetBufferBytes: Int,
+    val backBufferMs: Int,
+    val enableTunneling: Boolean
+)
+
+enum class StreamContainerHint {
+    HLS,
+    DASH,
+    PROGRESSIVE
+}
+
+/**
+ * Pure Kotlin helper that picks lag-free 4K buffer limits, container types,
+ * and readable UHD/HD badges for both Android TV boxes and phones.
+ */
+object PlaybackProfileSelector {
+    fun selectBufferProfile(
+        memoryClassMb: Int,
+        isLowRamDevice: Boolean,
+        isTvDevice: Boolean
+    ): AdaptiveBufferProfile {
+        return when {
+            isLowRamDevice || memoryClassMb <= 192 -> AdaptiveBufferProfile(
+                minBufferMs = 12_000,
+                maxBufferMs = 30_000,
+                bufferForPlaybackMs = 1_200,
+                bufferForPlaybackAfterRebufferMs = 2_500,
+                targetBufferBytes = 48 * 1024 * 1024,
+                backBufferMs = 8_000,
+                enableTunneling = false
+            )
+            memoryClassMb >= 384 -> AdaptiveBufferProfile(
+                minBufferMs = 20_000,
+                maxBufferMs = 60_000,
+                bufferForPlaybackMs = 1_500,
+                bufferForPlaybackAfterRebufferMs = 3_000,
+                targetBufferBytes = 128 * 1024 * 1024,
+                backBufferMs = 15_000,
+                enableTunneling = isTvDevice
+            )
+            else -> AdaptiveBufferProfile(
+                minBufferMs = 18_000,
+                maxBufferMs = 45_000,
+                bufferForPlaybackMs = 1_500,
+                bufferForPlaybackAfterRebufferMs = 3_000,
+                targetBufferBytes = 96 * 1024 * 1024,
+                backBufferMs = 12_000,
+                enableTunneling = isTvDevice
+            )
+        }
+    }
+
+    fun detectContainer(url: String, path: String?, forceHls: Boolean): StreamContainerHint {
+        if (forceHls) return StreamContainerHint.HLS
+        val lowerPath = path?.lowercase(Locale.ROOT).orEmpty()
+        val lowerUrl = url.lowercase(Locale.ROOT)
+        return when {
+            lowerPath.endsWith(".m3u8") ||
+                lowerPath.contains(".m3u8") ||
+                lowerUrl.contains("format=m3u8") ||
+                lowerUrl.contains("output=m3u8") ||
+                lowerUrl.contains("output=hls") -> StreamContainerHint.HLS
+            lowerPath.endsWith(".mpd") ||
+                lowerPath.contains(".mpd") ||
+                lowerUrl.contains("format=mpd") ||
+                lowerUrl.contains("format=dash") ||
+                lowerUrl.contains("output=dash") -> StreamContainerHint.DASH
+            else -> StreamContainerHint.PROGRESSIVE
+        }
+    }
+
+    fun is4kVideo(width: Int, height: Int): Boolean =
+        width >= 3800 || height >= 2000
+
+    fun formatVideoResolutionLabel(width: Int, height: Int): String? {
+        if (width <= 0 && height <= 0) return null
+        return when {
+            is4kVideo(width, height) -> "4K UHD"
+            width >= 2500 || height >= 1400 -> "1440p QHD"
+            width >= 1900 || height >= 1000 -> "1080p FHD"
+            width >= 1200 || height >= 700 -> "720p HD"
+            height > 0 -> "${height}p"
+            else -> "${width}w"
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 class VortexPlayerController(
     private val context: Context,
     private val scope: CoroutineScope
 ) {
     private val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    private val isTvDevice: Boolean =
+        (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)
+            ?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+
+    private val bufferProfile: AdaptiveBufferProfile = PlaybackProfileSelector.selectBufferProfile(
+        memoryClassMb = activityManager?.largeMemoryClass?.coerceAtLeast(activityManager.memoryClass) ?: 256,
+        isLowRamDevice = activityManager?.isLowRamDevice ?: false,
+        isTvDevice = isTvDevice
+    )
 
     private val _uiState = MutableStateFlow(PlayerUiState(volume = readInitialVolume()))
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
@@ -114,8 +282,16 @@ class VortexPlayerController(
     private var progressJob: Job? = null
     private var retriedWithoutExternalSubs = false
     private var retriedForcedHls = false
+    private var retriedLiveBehind = false
+    private var retriedWithoutTunneling = false
     private var pendingSeekMs = 0L
     private var lastProgressCallbackMs = 0L
+
+    @Volatile
+    private var isReleased = false
+
+    @Volatile
+    private var isPlayerCreated = false
 
     var onVodProgressUpdate: ((PlayerUiState) -> Unit)? = null
 
@@ -123,10 +299,16 @@ class VortexPlayerController(
         DefaultTrackSelector(context).apply {
             setParameters(
                 buildUponParameters()
+                    .setMaxVideoSize(4096, 2160)
+                    .setMaxVideoBitrate(Int.MAX_VALUE)
+                    .setForceHighestSupportedBitrate(false)
+                    .setExceedVideoConstraintsIfNecessary(false)
                     .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                    .setAllowVideoNonSeamlessAdaptiveness(true)
                     .setAllowAudioMixedMimeTypeAdaptiveness(true)
                     .setAllowAudioMixedDecoderSupportAdaptiveness(true)
                     .setAllowVideoMixedDecoderSupportAdaptiveness(true)
+                    .setTunnelingEnabled(bufferProfile.enableTunneling)
                     .setPreferredAudioLanguages("es", "spa", "en", "eng")
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             )
@@ -134,18 +316,32 @@ class VortexPlayerController(
     }
 
     val exoPlayer: ExoPlayer by lazy {
+        isPlayerCreated = true
+        val allocator = DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_200, 2_500)
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setAllocator(allocator)
+            .setBufferDurationsMs(
+                /* minBufferMs = */ bufferProfile.minBufferMs,
+                /* maxBufferMs = */ bufferProfile.maxBufferMs,
+                /* bufferForPlaybackMs = */ bufferProfile.bufferForPlaybackMs,
+                /* bufferForPlaybackAfterRebufferMs = */ bufferProfile.bufferForPlaybackAfterRebufferMs
+            )
+            .setTargetBufferBytes(bufferProfile.targetBufferBytes)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .setBackBuffer(bufferProfile.backBufferMs, true)
             .build()
 
+        // Async MediaCodec queueing eliminates 4K frame drops; decoder fallback keeps playback safe on all chipsets.
         val renderersFactory = DefaultRenderersFactory(context)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             .setEnableDecoderFallback(true)
+            .forceEnableMediaCodecAsynchronousQueueing()
 
         ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
+            .setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -161,14 +357,32 @@ class VortexPlayerController(
             }
     }
 
+    private fun safePositionMs(): Long {
+        if (!isPlayerCreated || isReleased) return _uiState.value.currentPositionMs
+        return runCatching {
+            val pos = exoPlayer.currentPosition
+            if (pos == C.TIME_UNSET || pos < 0L) 0L else pos
+        }.getOrDefault(_uiState.value.currentPositionMs)
+    }
+
+    private fun safeDurationMs(): Long {
+        if (!isPlayerCreated || isReleased) return _uiState.value.durationMs
+        return runCatching {
+            val dur = exoPlayer.duration
+            if (dur == C.TIME_UNSET || dur < 0L) 0L else dur
+        }.getOrDefault(0L)
+    }
+
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (isReleased) return
             val buffering = playbackState == Player.STATE_BUFFERING
-            val duration = exoPlayer.duration.coerceAtLeast(0L)
+            val duration = safeDurationMs()
             val isLive = if (_uiState.value.isVodContent && duration > 0L) {
                 false
             } else {
-                exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET
+                runCatching { exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET }
+                    .getOrDefault(!_uiState.value.isVodContent)
             }
             if (playbackState == Player.STATE_READY && pendingSeekMs > 1_500L) {
                 val targetSeek = if (duration > 5_000L) {
@@ -178,22 +392,33 @@ class VortexPlayerController(
                 }
                 pendingSeekMs = 0L
                 if (targetSeek > 1_000L) {
-                    exoPlayer.seekTo(targetSeek)
-                    _uiState.update { it.copy(currentPositionMs = targetSeek, durationMs = duration, isLiveStream = isLive) }
+                    runCatching { exoPlayer.seekTo(targetSeek) }
+                    _uiState.update {
+                        it.copy(
+                            currentPositionMs = targetSeek,
+                            durationMs = duration,
+                            isLiveStream = isLive
+                        )
+                    }
                 }
             }
             _uiState.update { state ->
-                state.copy(
-                    isBuffering = buffering,
-                    isLiveStream = isLive,
-                    durationMs = duration
-                )
+                if (state.isBuffering == buffering && state.isLiveStream == isLive && state.durationMs == duration) {
+                    state
+                } else {
+                    state.copy(
+                        isBuffering = buffering,
+                        isLiveStream = isLive,
+                        durationMs = duration
+                    )
+                }
             }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            val dur = exoPlayer.duration.coerceAtLeast(0L)
+            if (isReleased) return
+            val currentPos = safePositionMs()
+            val dur = safeDurationMs()
             _uiState.update {
                 it.copy(
                     isPlaying = isPlaying,
@@ -213,18 +438,62 @@ class VortexPlayerController(
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (isReleased) return
             _uiState.update {
-                it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height)
+                if (it.videoWidth == videoSize.width && it.videoHeight == videoSize.height) {
+                    it
+                } else {
+                    it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height)
+                }
             }
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            refreshTrackLists(tracks)
+            if (isReleased) return
+            runCatching { refreshTrackLists(tracks) }
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            if (isReleased) return
             val stream = lastStream
-            // Auto-recover if an external subtitle URL failed and killed MergingMediaSource
+
+            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && !retriedLiveBehind) {
+                retriedLiveBehind = true
+                runCatching {
+                    exoPlayer.seekToDefaultPosition()
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                }
+                return
+            }
+
+            // Preserve current position across auto-retries so the user never loses their timestamp.
+            val currentPos = safePositionMs()
+            if (_uiState.value.isVodContent && currentPos > 1_500L) {
+                pendingSeekMs = currentPos
+            }
+
+            // Some TV boxes advertise tunneling but fail on certain 4K HDR codecs: retry cleanly without tunneling.
+            val isDecoderOrFrameError = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                error.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+            if (stream != null && isDecoderOrFrameError && bufferProfile.enableTunneling && !retriedWithoutTunneling) {
+                retriedWithoutTunneling = true
+                runCatching {
+                    trackSelector.setParameters(
+                        trackSelector.buildUponParameters().setTunnelingEnabled(false)
+                    )
+                }
+                prepareAndPlayInternal(
+                    stream = stream,
+                    forceHls = retriedForcedHls
+                )
+                return
+            }
+
+            // Auto-recover if an external subtitle URL failed and broke MergingMediaSource
             if (stream != null && stream.externalSubtitles.isNotEmpty() && !retriedWithoutExternalSubs) {
                 retriedWithoutExternalSubs = true
                 prepareAndPlayInternal(
@@ -259,8 +528,11 @@ class VortexPlayerController(
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
                     "Formato de video no compatible con este enlace. Prueba otra fuente Stremio/Nuvio."
                 PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                PlaybackException.ERROR_CODE_DECODING_FAILED ->
-                    "No se pudo decodificar este archivo en el dispositivo. Intenta con otra fuente."
+                PlaybackException.ERROR_CODE_DECODING_FAILED,
+                PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+                    "Este dispositivo no pudo decodificar ese formato/perfil 4K. Prueba una fuente 4K HEVC/H.264 o 1080p."
+                PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ->
+                    "Esta fuente HTTP no pudo abrirse por seguridad. Prueba otra fuente HTTPS."
                 else -> "Error de reproducción: ${error.localizedMessage ?: "Señal interrumpida"}"
             }
             _uiState.update {
@@ -281,16 +553,19 @@ class VortexPlayerController(
         activeEpisodeId: String? = null,
         resumePositionMs: Long = 0L
     ) {
+        if (isReleased) return
         val prevSnapshot = _uiState.value
         if (prevSnapshot.activeChannel != null && prevSnapshot.isVodContent) {
-            val pos = exoPlayer.currentPosition.coerceAtLeast(prevSnapshot.currentPositionMs)
-            val dur = exoPlayer.duration.coerceAtLeast(prevSnapshot.durationMs)
+            val pos = safePositionMs().coerceAtLeast(prevSnapshot.currentPositionMs)
+            val dur = safeDurationMs().coerceAtLeast(prevSnapshot.durationMs)
             onVodProgressUpdate?.invoke(prevSnapshot.copy(currentPositionMs = pos, durationMs = dur))
         }
 
         lastStream = stream
         retriedWithoutExternalSubs = false
         retriedForcedHls = false
+        retriedLiveBehind = false
+        retriedWithoutTunneling = false
         pendingSeekMs = resumePositionMs.coerceAtLeast(0L)
         lastProgressCallbackMs = System.currentTimeMillis()
 
@@ -357,75 +632,110 @@ class VortexPlayerController(
     }
 
     private fun prepareAndPlayInternal(stream: PlayableStream, forceHls: Boolean) {
-        val sanitizedUrl = sanitizeStreamUrl(stream.streamUrl)
-        val mergedHeaders = LinkedHashMap<String, String>()
-        var customUa: String? = null
-        stream.headers.forEach { (k, v) ->
-            if (k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
-                customUa = v.trim()
-            } else if (v.isNotBlank()) {
-                mergedHeaders[k] = v.trim()
+        if (isReleased) return
+        val sanitizedUrl = HttpHeaderSanitizer.normalizeStreamUrl(stream.streamUrl)
+        if (!HttpHeaderSanitizer.isPlayableStreamUrl(sanitizedUrl)) {
+            _uiState.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    errorMessage = "Este enlace no es una fuente de video HTTP/HLS directa. Selecciona otra fuente o configura TorrServer/Debrid."
+                )
+            }
+            return
+        }
+
+        val uri = runCatching { Uri.parse(sanitizedUrl) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (uri == null || ((scheme == "http" || scheme == "https") && uri.host.isNullOrBlank())) {
+            _uiState.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    errorMessage = "La dirección del video no es válida. Prueba otra fuente disponible."
+                )
+            }
+            return
+        }
+
+        try {
+            val cleanHeaders = HttpHeaderSanitizer.sanitizeHeaders(stream.headers)
+            var customUa: String? = null
+            val requestProps = LinkedHashMap<String, String>()
+            cleanHeaders.forEach { (k, v) ->
+                if (k.equals("User-Agent", ignoreCase = true)) {
+                    customUa = v
+                } else {
+                    requestProps[k] = v
+                }
+            }
+            val resolvedUa = customUa
+                ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+            val httpFactory = OkHttpDataSource.Factory(okHttpClient)
+                .setUserAgent(resolvedUa)
+            if (requestProps.isNotEmpty()) {
+                httpFactory.setDefaultRequestProperties(requestProps)
+            }
+            val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+
+            val container = PlaybackProfileSelector.detectContainer(
+                url = sanitizedUrl,
+                path = uri.path,
+                forceHls = forceHls
+            )
+
+            val subtitleConfigs = stream.externalSubtitles
+                .take(6)
+                .mapNotNull { buildSubtitleConfig(it) }
+
+            val mediaItemBuilder = MediaItem.Builder()
+                .setUri(uri)
+                .setMediaId(stream.channel.id.toString())
+                .setSubtitleConfigurations(subtitleConfigs)
+
+            when (container) {
+                StreamContainerHint.HLS -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                StreamContainerHint.DASH -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+                StreamContainerHint.PROGRESSIVE -> Unit
+            }
+
+            val mediaItem = mediaItemBuilder.build()
+            val mediaSource = when {
+                container == StreamContainerHint.HLS && subtitleConfigs.isEmpty() ->
+                    HlsMediaSource.Factory(dataSourceFactory)
+                        .setAllowChunklessPreparation(true)
+                        .createMediaSource(mediaItem)
+                container == StreamContainerHint.DASH && subtitleConfigs.isEmpty() ->
+                    DashMediaSource.Factory(dataSourceFactory)
+                        .createMediaSource(mediaItem)
+                else -> {
+                    val extractorsFactory = DefaultExtractorsFactory()
+                        .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+                        .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES)
+                    DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+                        .createMediaSource(mediaItem)
+                }
+            }
+
+            exoPlayer.stop()
+            exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
+            exoPlayer.setMediaSource(mediaSource)
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    errorMessage = "No se pudo abrir esta fuente de video. Prueba con otra fuente disponible."
+                )
             }
         }
-        val resolvedUa = customUa
-            ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-        mergedHeaders["User-Agent"] = resolvedUa
-
-        val httpFactory = OkHttpDataSource.Factory(okHttpClient)
-            .setUserAgent(resolvedUa)
-            .setDefaultRequestProperties(mergedHeaders)
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-
-        val uri = Uri.parse(sanitizedUrl)
-        val lowerPath = uri.path?.lowercase().orEmpty()
-        val isHls = forceHls ||
-            lowerPath.endsWith(".m3u8") ||
-            lowerPath.contains(".m3u8") ||
-            sanitizedUrl.contains("format=m3u8", ignoreCase = true) ||
-            sanitizedUrl.contains("output=m3u8", ignoreCase = true) ||
-            sanitizedUrl.contains("output=hls", ignoreCase = true)
-
-        val subtitleConfigs = stream.externalSubtitles
-            .filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
-            .take(6)
-            .map { buildSubtitleConfig(it) }
-
-        val mediaItemBuilder = MediaItem.Builder()
-            .setUri(uri)
-            .setMediaId(stream.channel.id.toString())
-            .setSubtitleConfigurations(subtitleConfigs)
-
-        if (isHls) {
-            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        }
-
-        val mediaItem = mediaItemBuilder.build()
-        val extractorsFactory = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
-            .setConstantBitrateSeekingAlwaysEnabled(true)
-
-        val mediaSource = if (isHls && subtitleConfigs.isEmpty()) {
-            HlsMediaSource.Factory(dataSourceFactory)
-                .setAllowChunklessPreparation(true)
-                .createMediaSource(mediaItem)
-        } else {
-            DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
-                .createMediaSource(mediaItem)
-        }
-
-        exoPlayer.stop()
-        exoPlayer.setPlaybackSpeed(_uiState.value.playbackSpeed)
-        exoPlayer.setMediaSource(mediaSource)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
-    }
-
-    private fun sanitizeStreamUrl(raw: String): String {
-        return raw.trim().replace(" ", "%20")
     }
 
     private fun looksLikeVodFile(url: String): Boolean {
-        val lower = url.lowercase()
+        val lower = url.lowercase(Locale.ROOT)
         return lower.contains(".mp4") ||
             lower.contains(".mkv") ||
             lower.contains(".avi") ||
@@ -436,75 +746,89 @@ class VortexPlayerController(
     }
 
     fun selectAudioPreference(pref: AudioLanguagePreference) {
+        if (isReleased) return
         _uiState.update { it.copy(preferredAudio = pref) }
-        val builder = exoPlayer.trackSelectionParameters
-            .buildUpon()
-            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        runCatching {
+            val builder = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
 
-        if (pref.codes.isNotEmpty()) {
-            builder.setPreferredAudioLanguages(*pref.codes.toTypedArray())
-        } else {
-            builder.setPreferredAudioLanguages()
-        }
-        exoPlayer.trackSelectionParameters = builder.build()
-
-        if (pref.codes.isNotEmpty()) {
-            val matching = _uiState.value.audioTracks.firstOrNull { track ->
-                val lang = track.languageCode.lowercase()
-                val label = track.label.lowercase()
-                pref.codes.any { code -> lang.startsWith(code) } ||
-                    (pref == AudioLanguagePreference.SPANISH && (label.contains("español") || label.contains("spanish") || label.contains("latino") || label.contains("castellano"))) ||
-                    (pref == AudioLanguagePreference.ENGLISH && (label.contains("english") || label.contains("inglés") || label.contains("ingles")))
+            if (pref.codes.isNotEmpty()) {
+                builder.setPreferredAudioLanguages(*pref.codes.toTypedArray())
+            } else {
+                builder.setPreferredAudioLanguages()
             }
-            if (matching != null) {
-                selectSpecificAudioTrack(matching)
+            exoPlayer.trackSelectionParameters = builder.build()
+
+            if (pref.codes.isNotEmpty()) {
+                val matching = _uiState.value.audioTracks.firstOrNull { track ->
+                    val lang = track.languageCode.lowercase(Locale.ROOT)
+                    val label = track.label.lowercase(Locale.ROOT)
+                    pref.codes.any { code -> lang.startsWith(code) } ||
+                        (pref == AudioLanguagePreference.SPANISH && (label.contains("español") || label.contains("spanish") || label.contains("latino") || label.contains("castellano"))) ||
+                        (pref == AudioLanguagePreference.ENGLISH && (label.contains("english") || label.contains("inglés") || label.contains("ingles")))
+                }
+                if (matching != null) {
+                    selectSpecificAudioTrack(matching)
+                }
             }
         }
     }
 
     fun selectSpecificAudioTrack(choice: TrackChoice) {
-        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-            .buildUpon()
-            .setOverrideForType(
-                TrackSelectionOverride(choice.mediaTrackGroup, choice.trackIndex)
-            )
-            .build()
+        if (isReleased) return
+        runCatching {
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setOverrideForType(
+                    TrackSelectionOverride(choice.mediaTrackGroup, choice.trackIndex)
+                )
+                .build()
+        }
     }
 
     fun selectSpecificSubtitleTrack(choice: TrackChoice) {
+        if (isReleased) return
         _uiState.update { it.copy(subtitlesEnabled = true) }
-        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-            .buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .setOverrideForType(
-                TrackSelectionOverride(choice.mediaTrackGroup, choice.trackIndex)
-            )
-            .build()
+        runCatching {
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(
+                    TrackSelectionOverride(choice.mediaTrackGroup, choice.trackIndex)
+                )
+                .build()
+        }
     }
 
     fun setSubtitleLanguage(langCode: String?) {
+        if (isReleased) return
         if (langCode == null) {
             _uiState.update { it.copy(subtitlesEnabled = false) }
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                .buildUpon()
-                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                .build()
+            runCatching {
+                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+            }
             return
         }
 
         _uiState.update { it.copy(subtitlesEnabled = true) }
         val codes = if (langCode == "es") arrayOf("es", "spa", "es-419", "lat") else arrayOf("en", "eng")
-        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-            .buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            .setPreferredTextLanguages(*codes)
-            .build()
+        runCatching {
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setPreferredTextLanguages(*codes)
+                .build()
+        }
 
         val match = _uiState.value.subtitleTracks.firstOrNull { sub ->
-            val l = sub.languageCode.lowercase()
-            val lbl = sub.label.lowercase()
+            val l = sub.languageCode.lowercase(Locale.ROOT)
+            val lbl = sub.label.lowercase(Locale.ROOT)
             codes.any { l.startsWith(it) } ||
                 (langCode == "es" && (lbl.contains("español") || lbl.contains("spanish") || lbl.contains("latino"))) ||
                 (langCode == "en" && (lbl.contains("english") || lbl.contains("inglés") || lbl.contains("ingles")))
@@ -515,11 +839,12 @@ class VortexPlayerController(
     }
 
     fun cyclePlaybackSpeed() {
+        if (isReleased) return
         val speeds = listOf(1.0f, 1.25f, 1.5f, 0.75f)
         val current = _uiState.value.playbackSpeed
         val idx = speeds.indexOfFirst { kotlin.math.abs(it - current) < 0.05f }
         val next = speeds[(idx + 1) % speeds.size]
-        exoPlayer.setPlaybackSpeed(next)
+        runCatching { exoPlayer.setPlaybackSpeed(next) }
         _uiState.update { it.copy(playbackSpeed = next) }
     }
 
@@ -569,25 +894,31 @@ class VortexPlayerController(
         }
 
         _uiState.update {
-            it.copy(
-                audioTracks = audioList,
-                subtitleTracks = subList,
-                subtitlesEnabled = anySubSelected
-            )
+            if (it.audioTracks == audioList && it.subtitleTracks == subList && it.subtitlesEnabled == anySubSelected) {
+                it
+            } else {
+                it.copy(
+                    audioTracks = audioList,
+                    subtitleTracks = subList,
+                    subtitlesEnabled = anySubSelected
+                )
+            }
         }
     }
 
     private fun buildTrackLabel(format: Format, fallback: String): String {
         val lang = format.language?.trim().orEmpty()
-        val langName = when (lang.lowercase()) {
+        val langName = when (lang.lowercase(Locale.ROOT)) {
             "es", "spa", "es-419", "es-mx", "es-es", "lat" -> "Español"
             "en", "eng", "en-us", "en-gb" -> "Inglés"
             "pt", "por", "pt-br" -> "Portugués"
             "fr", "fra", "fre" -> "Francés"
             "" -> ""
-            else -> Locale.forLanguageTag(lang).getDisplayLanguage(Locale("es"))
-                .replaceFirstChar { c -> c.uppercaseChar() }
-                .ifBlank { lang.uppercase() }
+            else -> runCatching {
+                Locale.forLanguageTag(lang).getDisplayLanguage(Locale.forLanguageTag("es"))
+                    .replaceFirstChar { c -> c.uppercaseChar() }
+                    .ifBlank { lang.uppercase(Locale.ROOT) }
+            }.getOrDefault(lang.uppercase(Locale.ROOT))
         }
         val rawLabel = format.label?.trim().orEmpty()
         return when {
@@ -599,69 +930,107 @@ class VortexPlayerController(
         }
     }
 
-    private fun buildSubtitleConfig(sub: AddonSubtitleTrack): MediaItem.SubtitleConfiguration {
-        val lowerUrl = sub.url.lowercase()
+    private fun buildSubtitleConfig(sub: AddonSubtitleTrack): MediaItem.SubtitleConfiguration? {
+        val normalized = HttpHeaderSanitizer.normalizeStreamUrl(sub.url)
+        val lowerUrl = normalized.lowercase(Locale.ROOT)
+        if (!lowerUrl.startsWith("http://") && !lowerUrl.startsWith("https://")) return null
+        val uri = runCatching { Uri.parse(normalized) }.getOrNull() ?: return null
+        if (uri.host.isNullOrBlank()) return null
+
         val mime = when {
             lowerUrl.contains(".vtt") -> MimeTypes.TEXT_VTT
             lowerUrl.contains(".ass") || lowerUrl.contains(".ssa") -> MimeTypes.TEXT_SSA
             else -> MimeTypes.APPLICATION_SUBRIP
         }
-        return MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-            .setMimeType(mime)
-            .setLanguage(sub.lang)
-            .setLabel(sub.label)
-            .setSelectionFlags(0)
-            .build()
+        return runCatching {
+            MediaItem.SubtitleConfiguration.Builder(uri)
+                .setMimeType(mime)
+                .setLanguage(sub.lang.ifBlank { "es" })
+                .setLabel(sub.label.ifBlank { "Subtítulo" })
+                .setSelectionFlags(0)
+                .build()
+        }.getOrNull()
     }
 
     fun retryCurrentStream() {
+        if (isReleased) return
         lastStream?.let {
+            val currentPos = safePositionMs()
+            if (_uiState.value.isVodContent && currentPos > 1_500L) {
+                pendingSeekMs = currentPos
+            }
             retriedWithoutExternalSubs = false
             retriedForcedHls = false
+            retriedLiveBehind = false
+            retriedWithoutTunneling = false
+            if (bufferProfile.enableTunneling) {
+                runCatching {
+                    trackSelector.setParameters(
+                        trackSelector.buildUponParameters().setTunnelingEnabled(true)
+                    )
+                }
+            }
             _uiState.update { state -> state.copy(isBuffering = true, errorMessage = null) }
             prepareAndPlayInternal(it, forceHls = false)
         }
     }
 
     fun togglePlayPause() {
-        if (exoPlayer.isPlaying) {
-            exoPlayer.pause()
-        } else {
-            if (exoPlayer.playbackState == Player.STATE_IDLE || _uiState.value.errorMessage != null) {
-                retryCurrentStream()
+        if (isReleased) return
+        runCatching {
+            if (exoPlayer.isPlaying) {
+                exoPlayer.pause()
             } else {
-                exoPlayer.play()
+                if (exoPlayer.playbackState == Player.STATE_IDLE || _uiState.value.errorMessage != null) {
+                    retryCurrentStream()
+                } else {
+                    exoPlayer.play()
+                }
             }
         }
     }
 
     fun seekTo(positionMs: Long) {
-        if (exoPlayer.isCurrentMediaItemSeekable || _uiState.value.isVodContent) {
-            exoPlayer.seekTo(positionMs.coerceAtLeast(0L))
-            _uiState.update { it.copy(currentPositionMs = positionMs.coerceAtLeast(0L)) }
+        if (isReleased) return
+        val maxDur = safeDurationMs()
+        val clamped = if (maxDur > 0L) {
+            positionMs.coerceIn(0L, maxDur)
+        } else {
+            positionMs.coerceAtLeast(0L)
+        }
+        runCatching {
+            if (exoPlayer.isCurrentMediaItemSeekable || _uiState.value.isVodContent) {
+                exoPlayer.seekTo(clamped)
+                _uiState.update { it.copy(currentPositionMs = clamped) }
+            }
         }
     }
 
     fun seekToLiveEdge() {
-        if (exoPlayer.isCurrentMediaItemLive) {
-            exoPlayer.seekToDefaultPosition()
+        if (isReleased) return
+        runCatching {
+            if (exoPlayer.isCurrentMediaItemLive) {
+                exoPlayer.seekToDefaultPosition()
+            }
         }
     }
 
     fun setVolume(volume: Float) {
+        if (isReleased) return
         val clamped = volume.coerceIn(0f, 1f)
-        exoPlayer.volume = clamped
+        runCatching { exoPlayer.volume = clamped }
         _uiState.update { it.copy(volume = clamped, isMuted = clamped == 0f) }
     }
 
     fun toggleMute() {
+        if (isReleased) return
         val currentlyMuted = _uiState.value.isMuted
         if (currentlyMuted) {
             val restored = _uiState.value.volume.takeIf { it > 0.05f } ?: 0.8f
-            exoPlayer.volume = restored
+            runCatching { exoPlayer.volume = restored }
             _uiState.update { it.copy(isMuted = false, volume = restored) }
         } else {
-            exoPlayer.volume = 0f
+            runCatching { exoPlayer.volume = 0f }
             _uiState.update { it.copy(isMuted = true) }
         }
     }
@@ -683,13 +1052,17 @@ class VortexPlayerController(
         progressJob?.cancel()
         val snap = _uiState.value
         if (snap.activeChannel != null && snap.isVodContent) {
-            val pos = exoPlayer.currentPosition.coerceAtLeast(snap.currentPositionMs)
-            val dur = exoPlayer.duration.coerceAtLeast(snap.durationMs)
+            val pos = safePositionMs().coerceAtLeast(snap.currentPositionMs)
+            val dur = safeDurationMs().coerceAtLeast(snap.durationMs)
             onVodProgressUpdate?.invoke(snap.copy(currentPositionMs = pos, durationMs = dur))
         }
         pendingSeekMs = 0L
-        exoPlayer.stop()
-        exoPlayer.clearMediaItems()
+        if (isPlayerCreated && !isReleased) {
+            runCatching {
+                exoPlayer.stop()
+                exoPlayer.clearMediaItems()
+            }
+        }
         _uiState.update {
             it.copy(
                 activeChannel = null,
@@ -703,34 +1076,52 @@ class VortexPlayerController(
     }
 
     fun release() {
+        if (isReleased) return
+        isReleased = true
         progressJob?.cancel()
-        exoPlayer.removeListener(playerListener)
-        exoPlayer.release()
+        if (isPlayerCreated) {
+            runCatching {
+                exoPlayer.removeListener(playerListener)
+                exoPlayer.release()
+            }
+        }
+        runCatching { okHttpClient.connectionPool.evictAll() }
     }
 
     private fun startProgressTicker() {
         progressJob?.cancel()
         progressJob = scope.launch(Dispatchers.Main) {
-            while (isActive) {
-                val dur = exoPlayer.duration.coerceAtLeast(0L)
-                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                val live = if (_uiState.value.isVodContent && dur > 0L) {
-                    false
-                } else {
-                    exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET
-                }
-                _uiState.update {
-                    it.copy(
-                        currentPositionMs = pos,
-                        durationMs = dur,
-                        isLiveStream = live
-                    )
-                }
-                val snap = _uiState.value
-                val now = System.currentTimeMillis()
-                if (snap.activeChannel != null && snap.isVodContent && now - lastProgressCallbackMs >= 5_000L) {
-                    lastProgressCallbackMs = now
-                    onVodProgressUpdate?.invoke(snap)
+            while (isActive && !isReleased) {
+                try {
+                    val dur = safeDurationMs()
+                    val pos = safePositionMs()
+                    val live = if (_uiState.value.isVodContent && dur > 0L) {
+                        false
+                    } else {
+                        runCatching { exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET }
+                            .getOrDefault(!_uiState.value.isVodContent)
+                    }
+                    _uiState.update {
+                        if (it.currentPositionMs == pos && it.durationMs == dur && it.isLiveStream == live) {
+                            it
+                        } else {
+                            it.copy(
+                                currentPositionMs = pos,
+                                durationMs = dur,
+                                isLiveStream = live
+                            )
+                        }
+                    }
+                    val snap = _uiState.value
+                    val now = System.currentTimeMillis()
+                    if (snap.activeChannel != null && snap.isVodContent && now - lastProgressCallbackMs >= 5_000L) {
+                        lastProgressCallbackMs = now
+                        onVodProgressUpdate?.invoke(snap)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    // Ignore transient player reads while buffering/switching streams
                 }
                 delay(1000L)
             }
@@ -739,8 +1130,10 @@ class VortexPlayerController(
 
     private fun readInitialVolume(): Float {
         val manager = audioManager ?: return 1f
-        val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val current = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        return (current.toFloat() / max.toFloat()).coerceIn(0.2f, 1f)
+        return runCatching {
+            val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val current = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            (current.toFloat() / max.toFloat()).coerceIn(0.2f, 1f)
+        }.getOrDefault(1f)
     }
 }

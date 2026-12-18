@@ -463,6 +463,7 @@ fun VortexTvApp(
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            val phoneAcct = uiState.phoneAccount
                             if (isSignedIn) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -545,8 +546,7 @@ fun VortexTvApp(
                                         )
                                     }
                                 }
-                            } else if (uiState.phoneAccount != null) {
-                                val phoneAcct = uiState.phoneAccount!!
+                            } else if (phoneAcct != null) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -980,7 +980,11 @@ fun VortexTvApp(
                             vodState = uiState.vodDetail,
                             addons = uiState.addons,
                             torrentBridgeConfig = uiState.torrentBridgeConfig,
-                            onBack = { navController.popBackStack() },
+                            onBack = {
+                                if (!navController.popBackStack()) {
+                                    navigateTo(AppDestination.HOME)
+                                }
+                            },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onSelectSeason = viewModel::selectVodSeason,
                             onSelectEpisode = viewModel::loadVodEpisodeStreams,
@@ -1098,7 +1102,11 @@ fun VortexTvApp(
                             playerState = playerState,
                             quickSwitcherChannels = uiState.quickSwitcherChannels,
                             isWideLayout = isWideLayout,
-                            onBack = { navController.popBackStack() },
+                            onBack = {
+                                if (!navController.popBackStack()) {
+                                    navigateTo(AppDestination.HOME)
+                                }
+                            },
                             onPlayChannel = { channel -> viewModel.playChannel(channel) },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onShowChannelInfo = viewModel::showChannelInfo,

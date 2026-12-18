@@ -346,7 +346,9 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
             posterUrl = poster,
             releaseInfo = release,
             genres = genres,
-            episodes = episodes.sortedWith(compareBy<AddonEpisode> { it.season }.thenBy { it.episode })
+            episodes = episodes
+                .distinctBy { "${it.season}:${it.episode}:${it.id}" }
+                .sortedWith(compareBy<AddonEpisode> { it.season }.thenBy { it.episode })
         )
     }
 

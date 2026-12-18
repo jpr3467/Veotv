@@ -39,6 +39,7 @@ import com.example.parser.ParsedM3uPlaylist
 import com.example.parser.SpanishSynopsisTranslator
 import com.example.parser.StremioAddonClient
 import com.example.parser.XmltvEpgParser
+import com.example.player.HttpHeaderSanitizer
 import com.example.security.CredentialCipher
 import com.example.security.KeystoreCredentialCipher
 import com.example.security.UrlCredentialSanitizer
@@ -972,7 +973,8 @@ class IptvRepository(
                 runCatching { downloadAndStoreEpg(playlistId, epg, headers) }
             }
 
-            playlistDao.getPlaylistById(playlistId)!!.toDomain()
+            playlistDao.getPlaylistById(playlistId)?.toDomain()
+                ?: throw IllegalStateException("No se pudo recuperar la lista actualizada.")
         }
     }
 
@@ -1093,7 +1095,7 @@ class IptvRepository(
         fallbackName: String
     ): ParsedM3uPlaylist {
         val reqBuilder = Request.Builder().url(url)
-        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+        HttpHeaderSanitizer.sanitizeHeaders(headers).forEach { (k, v) -> reqBuilder.header(k, v) }
         okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("Error del servidor (${response.code}) al descargar la lista.")
@@ -1111,7 +1113,7 @@ class IptvRepository(
         headers: Map<String, String>
     ): Int {
         val reqBuilder = Request.Builder().url(epgUrl)
-        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+        HttpHeaderSanitizer.sanitizeHeaders(headers).forEach { (k, v) -> reqBuilder.header(k, v) }
         okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("Error HTTP ${response.code} al descargar guía EPG.")
