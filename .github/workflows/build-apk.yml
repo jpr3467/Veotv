@@ -50,11 +50,14 @@ jobs:
 
       - name: Build Debug APK
         run: |
+          if [ ! -f app/google-services.json ]; then
+            echo "::warning::app/google-services.json no encontrado; el login de Google requerirá subir ese archivo."
+          fi
           if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
-            ./gradlew :app:assembleDebug --no-daemon
+            ./gradlew :app:assembleDebug --no-daemon --console=plain
           else
-            gradle :app:assembleDebug --no-daemon
+            gradle :app:assembleDebug --no-daemon --console=plain
           fi
 
       - name: Upload VortexTV APK Artifact
