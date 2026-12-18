@@ -7,8 +7,13 @@ import com.example.model.AddonMetaDetail
 import com.example.model.AddonStreamOption
 import com.example.model.AddonStreamsFetchResult
 import com.example.model.AddonSubtitleTrack
+import com.example.model.DebridProvider
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -356,25 +361,45 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
 
         for (i in 0 until streams.length()) {
             val s = streams.optJSONObject(i) ?: continue
-            var streamUrl = s.optString("url").trim()
-            if (streamUrl.isBlank()) {
-                val sourcesArr = s.optJSONArray("sources")
-                if (sourcesArr != null && sourcesArr.length() > 0) {
-                    for (j in 0 until sourcesArr.length()) {
-                        val candidate = sourcesArr.optString(j).trim()
-                        if (candidate.startsWith("http://", true) || candidate.startsWith("https://", true)) {
-                            streamUrl = candidate
-                            break
-                        }
-                    }
+            val candidateUrls = mutableListOf<String>()
+
+            fun addCandidateUrl(raw: String) {
+                val trimmed = raw.trim()
+                if (trimmed.isBlank()) return
+                val resolved = if (trimmed.startsWith("/")) "$cleanBase$trimmed" else trimmed
+                if (resolved.startsWith("http://", true) || resolved.startsWith("https://", true)) {
+                    candidateUrls.add(resolved)
                 }
             }
 
-            if (!streamUrl.startsWith("http://", true) && !streamUrl.startsWith("https://", true)) {
-                if (s.optString("infoHash").isNotBlank()) {
-                    torrentOnlyCount++
+            addCandidateUrl(s.optString("url"))
+            addCandidateUrl(s.optString("hls"))
+            addCandidateUrl(s.optString("fileUrl"))
+            addCandidateUrl(s.optString("directUrl"))
+            addCandidateUrl(s.optString("streamUrl"))
+
+            val trackers = mutableListOf<String>()
+            val sourcesArr = s.optJSONArray("sources")
+            if (sourcesArr != null && sourcesArr.length() > 0) {
+                for (j in 0 until sourcesArr.length()) {
+                    val item = sourcesArr.opt(j)
+                    when (item) {
+                        is String -> {
+                            val trimmed = item.trim()
+                            if (trimmed.startsWith("tracker:", ignoreCase = true)) {
+                                val tr = trimmed.removePrefix("tracker:").trim()
+                                if (tr.isNotBlank()) trackers.add(tr)
+                            } else {
+                                addCandidateUrl(trimmed)
+                            }
+                        }
+                        is JSONObject -> {
+                            addCandidateUrl(item.optString("url"))
+                            addCandidateUrl(item.optString("file"))
+                            addCandidateUrl(item.optString("src"))
+                        }
+                    }
                 }
-                continue
             }
 
             val namePart = s.optString("name", addonName).trim()
@@ -399,20 +424,204 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
                 }
 
             val subs = parseSubtitlesArray(s.optJSONArray("subtitles"))
-            results.add(
-                AddonStreamOption(
-                    title = namePart.ifBlank { addonName },
-                    subtitleInfo = titlePart.ifBlank { streamUrl.substringAfterLast('/').substringBefore('?') },
-                    streamUrl = streamUrl,
-                    headers = headers,
-                    addonName = addonName,
-                    externalSubtitles = subs,
-                    qualityTag = detectQualityTag(combinedText),
-                    languageHint = detectLanguageHint(combinedText)
+            val distinctUrls = candidateUrls.distinct()
+
+            if (distinctUrls.isNotEmpty()) {
+                distinctUrls.forEachIndexed { idx, streamUrl ->
+                    val suffix = if (distinctUrls.size > 1) " (#${idx + 1})" else ""
+                    results.add(
+                        AddonStreamOption(
+                            title = (namePart.ifBlank { addonName }) + suffix,
+                            subtitleInfo = titlePart.ifBlank { streamUrl.substringAfterLast('/').substringBefore('?') },
+                            streamUrl = streamUrl,
+                            headers = headers,
+                            addonName = addonName,
+                            externalSubtitles = subs,
+                            qualityTag = detectQualityTag(combinedText),
+                            languageHint = detectLanguageHint(combinedText)
+                        )
+                    )
+                }
+                continue
+            }
+
+            val infoHash = s.optString("infoHash").trim()
+            if (infoHash.isNotBlank()) {
+                torrentOnlyCount++
+                val fileIdx = if (s.has("fileIdx") && !s.isNull("fileIdx")) s.optInt("fileIdx") else null
+                val trackerQuery = trackers.take(6).joinToString("") { "&tr=${encodeSegment(it)}" }
+                val dnQuery = encodeSegment(titlePart.ifBlank { namePart.ifBlank { infoHash } }.take(80))
+                val magnetUri = "magnet:?xt=urn:btih:$infoHash&dn=$dnQuery$trackerQuery"
+                results.add(
+                    AddonStreamOption(
+                        title = namePart.ifBlank { addonName },
+                        subtitleInfo = titlePart.ifBlank { "Torrent P2P ($infoHash)" },
+                        streamUrl = magnetUri,
+                        headers = headers,
+                        addonName = addonName,
+                        externalSubtitles = subs,
+                        qualityTag = detectQualityTag(combinedText),
+                        languageHint = detectLanguageHint(combinedText),
+                        isTorrentP2P = true,
+                        infoHash = infoHash,
+                        fileIdx = fileIdx,
+                        magnetUri = magnetUri,
+                        trackers = trackers
+                    )
                 )
-            )
+            }
         }
         return AddonStreamsFetchResult(streams = results, torrentOnlyCount = torrentOnlyCount)
+    }
+
+    fun buildTorrServerStreamUrl(
+        torrServerBaseUrl: String,
+        infoHash: String,
+        fileIdx: Int?,
+        title: String
+    ): String {
+        val clean = torrServerBaseUrl.trim().trimEnd('/')
+        val safeName = encodeSegment(title.ifBlank { "video" }.take(60))
+        val idx = fileIdx ?: 0
+        return "$clean/stream/$safeName?link=${infoHash.lowercase()}&index=$idx&play"
+    }
+
+    fun resolveTorrentWithDebrid(
+        provider: DebridProvider,
+        apiToken: String,
+        magnetUri: String,
+        fileIdx: Int?
+    ): String {
+        val token = apiToken.trim()
+        require(token.isNotBlank()) { "Falta el token de ${provider.displayName}." }
+        return when (provider) {
+            DebridProvider.NONE -> throw IllegalStateException("No hay proveedor Debrid configurado.")
+            DebridProvider.REAL_DEBRID -> resolveRealDebrid(token, magnetUri, fileIdx)
+            DebridProvider.TORBOX -> resolveTorBox(token, magnetUri, fileIdx)
+            DebridProvider.ALLDEBRID -> resolveAllDebrid(token, magnetUri, fileIdx)
+        }
+    }
+
+    private fun resolveRealDebrid(token: String, magnetUri: String, fileIdx: Int?): String {
+        val addBody = FormBody.Builder().add("magnet", magnetUri).build()
+        val addJson = executePostJson(
+            url = "https://api.real-debrid.com/rest/1.0/torrents/addMagnet",
+            body = addBody,
+            bearerToken = token
+        )
+        val torrentId = JSONObject(addJson).getString("id")
+
+        val infoUrl = "https://api.real-debrid.com/rest/1.0/torrents/info/$torrentId"
+        var infoObj = JSONObject(executeGetWithAuth(infoUrl, token))
+        val filesArr = infoObj.optJSONArray("files")
+        val selectedFileId = if (filesArr != null && filesArr.length() > 0) {
+            if (fileIdx != null && fileIdx in 0 until filesArr.length()) {
+                filesArr.optJSONObject(fileIdx)?.optInt("id")?.toString() ?: "all"
+            } else {
+                var bestId = "all"
+                var bestBytes = -1L
+                for (i in 0 until filesArr.length()) {
+                    val f = filesArr.optJSONObject(i) ?: continue
+                    val path = f.optString("path").lowercase()
+                    val bytes = f.optLong("bytes", 0L)
+                    if ((path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".avi") || path.endsWith(".mov")) && bytes > bestBytes) {
+                        bestBytes = bytes
+                        bestId = f.optInt("id").toString()
+                    }
+                }
+                bestId
+            }
+        } else "all"
+
+        executePostJson(
+            url = "https://api.real-debrid.com/rest/1.0/torrents/selectFiles/$torrentId",
+            body = FormBody.Builder().add("files", selectedFileId).build(),
+            bearerToken = token
+        )
+
+        repeat(4) {
+            infoObj = JSONObject(executeGetWithAuth(infoUrl, token))
+            val links = infoObj.optJSONArray("links")
+            if (links != null && links.length() > 0) {
+                val restrictedUrl = links.optString(0)
+                if (restrictedUrl.isNotBlank()) {
+                    val unrestrictJson = executePostJson(
+                        url = "https://api.real-debrid.com/rest/1.0/unrestrict/link",
+                        body = FormBody.Builder().add("link", restrictedUrl).build(),
+                        bearerToken = token
+                    )
+                    val downloadUrl = JSONObject(unrestrictJson).optString("download")
+                    if (downloadUrl.startsWith("http", true)) return downloadUrl
+                }
+            }
+            Thread.sleep(900)
+        }
+        throw IllegalStateException("El torrent aún no está en caché de Real-Debrid. Intenta otra fuente.")
+    }
+
+    private fun resolveTorBox(token: String, magnetUri: String, fileIdx: Int?): String {
+        val reqBody = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("magnet", magnetUri)
+            .build()
+        val addJson = executePostJson(
+            url = "https://api.torbox.app/v1/api/torrents/createtorrent",
+            body = reqBody,
+            bearerToken = token
+        )
+        val dataObj = JSONObject(addJson).optJSONObject("data")
+            ?: throw IllegalStateException("TorBox no devolvió información del torrent.")
+        val torrentId = dataObj.optInt("torrent_id", -1)
+        require(torrentId > 0) { "TorBox no pudo registrar este torrent." }
+
+        val listJson = executeGetWithAuth("https://api.torbox.app/v1/api/torrents/mylist?id=$torrentId", token)
+        val listData = JSONObject(listJson).optJSONObject("data")
+        val files = listData?.optJSONArray("files")
+        var fileId = fileIdx ?: 0
+        if (files != null && files.length() > 0) {
+            if (fileIdx != null && fileIdx in 0 until files.length()) {
+                fileId = files.optJSONObject(fileIdx)?.optInt("id", fileIdx) ?: fileIdx
+            } else {
+                var maxSize = -1L
+                for (i in 0 until files.length()) {
+                    val f = files.optJSONObject(i) ?: continue
+                    val size = f.optLong("size", 0L)
+                    if (size > maxSize) {
+                        maxSize = size
+                        fileId = f.optInt("id", i)
+                    }
+                }
+            }
+        }
+        val dlJson = executeGetWithAuth(
+            "https://api.torbox.app/v1/api/torrents/requestdl?token=$token&torrent_id=$torrentId&file_id=$fileId&zip_link=false",
+            token
+        )
+        val dlUrl = JSONObject(dlJson).optString("data")
+        if (dlUrl.startsWith("http", true)) return dlUrl
+        throw IllegalStateException("El enlace aún no está en caché listo en TorBox.")
+    }
+
+    private fun resolveAllDebrid(token: String, magnetUri: String, fileIdx: Int?): String {
+        val uploadJson = executePostJson(
+            url = "https://api.alldebrid.com/v4/magnet/upload?agent=VortexTV&apikey=$token",
+            body = FormBody.Builder().add("magnets[]", magnetUri).build(),
+            bearerToken = null
+        )
+        val magnets = JSONObject(uploadJson).optJSONObject("data")?.optJSONArray("magnets")
+        val magnetId = magnets?.optJSONObject(0)?.optInt("id", -1) ?: -1
+        require(magnetId > 0) { "AllDebrid no aceptó este magnet." }
+
+        val statusJson = executeGet("https://api.alldebrid.com/v4/magnet/status?agent=VortexTV&apikey=$token&id=$magnetId")
+        val links = JSONObject(statusJson).optJSONObject("data")?.optJSONObject("magnets")?.optJSONArray("links")
+        val targetIdx = (fileIdx ?: 0).coerceIn(0, ((links?.length() ?: 1) - 1).coerceAtLeast(0))
+        val lockedLink = links?.optJSONObject(targetIdx)?.optString("link").orEmpty()
+        require(lockedLink.isNotBlank()) { "El torrent no está en caché de AllDebrid todavía." }
+
+        val unlockJson = executeGet("https://api.alldebrid.com/v4/link/unlock?agent=VortexTV&apikey=$token&link=${encodeSegment(lockedLink)}")
+        val streamUrl = JSONObject(unlockJson).optJSONObject("data")?.optString("link").orEmpty()
+        if (streamUrl.startsWith("http", true)) return streamUrl
+        throw IllegalStateException("No se pudo desbloquear el enlace en AllDebrid.")
     }
 
     fun fetchSubtitles(baseUrl: String, type: String, mediaId: String): List<AddonSubtitleTrack> {
@@ -479,6 +688,38 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
                 throw IllegalStateException("El addon respondió con error HTTP ${response.code}")
             }
             return response.body?.string() ?: throw IllegalStateException("Respuesta vacía del addon.")
+        }
+    }
+
+    private fun executeGetWithAuth(url: String, bearerToken: String): String {
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("Authorization", "Bearer $bearerToken")
+            .build()
+        okHttpClient.newCall(req).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IllegalStateException("Error Debrid HTTP ${response.code}: ${bodyStr.take(120)}")
+            }
+            return bodyStr
+        }
+    }
+
+    private fun executePostJson(url: String, body: okhttp3.RequestBody, bearerToken: String?): String {
+        val builder = Request.Builder()
+            .url(url)
+            .post(body)
+            .header("Accept", "application/json")
+        if (!bearerToken.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $bearerToken")
+        }
+        okHttpClient.newCall(builder.build()).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IllegalStateException("Error Debrid HTTP ${response.code}: ${bodyStr.take(120)}")
+            }
+            return bodyStr
         }
     }
 

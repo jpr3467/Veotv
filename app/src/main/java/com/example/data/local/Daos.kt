@@ -311,3 +311,40 @@ interface AddonDao {
     @Query("DELETE FROM addons WHERE id = :id")
     suspend fun deleteAddonById(id: Long)
 }
+
+@Dao
+interface VodWatchProgressDao {
+    @Query("SELECT * FROM vod_watch_progress ORDER BY updatedAtMillis DESC LIMIT 60")
+    fun observeAllProgress(): Flow<List<VodWatchProgressEntity>>
+
+    @Query("SELECT * FROM vod_watch_progress ORDER BY updatedAtMillis DESC LIMIT 60")
+    suspend fun getAllProgressOnce(): List<VodWatchProgressEntity>
+
+    @Query("SELECT * FROM vod_watch_progress WHERE mediaKey = :mediaKey LIMIT 1")
+    suspend fun getByMediaKey(mediaKey: String): VodWatchProgressEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertProgress(item: VodWatchProgressEntity)
+
+    @Query("DELETE FROM vod_watch_progress WHERE mediaKey = :mediaKey")
+    suspend fun deleteByMediaKey(mediaKey: String)
+
+    @Query("DELETE FROM vod_watch_progress")
+    suspend fun clearAll()
+}
+
+@Dao
+interface PhoneAccountDao {
+    @Query("SELECT * FROM phone_accounts WHERE phoneE164 = :phoneE164 LIMIT 1")
+    suspend fun getAccount(phoneE164: String): PhoneAccountEntity?
+
+    @Query("SELECT * FROM phone_accounts WHERE phoneE164 = :phoneE164 LIMIT 1")
+    fun observeAccount(phoneE164: String): Flow<PhoneAccountEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAccount(account: PhoneAccountEntity)
+
+    @Query("UPDATE phone_accounts SET encryptedVaultJson = :vaultJson, updatedAtMillis = :updatedAtMillis WHERE phoneE164 = :phoneE164")
+    suspend fun updateVault(phoneE164: String, vaultJson: String, updatedAtMillis: Long)
+}
+

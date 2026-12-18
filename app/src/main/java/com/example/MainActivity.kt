@@ -2,6 +2,7 @@ package com.example
 
 import android.app.UiModeManager
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
@@ -37,6 +38,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudSync
@@ -48,8 +50,11 @@ import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -115,6 +120,7 @@ import com.example.ui.AppDestination
 import com.example.ui.MainViewModel
 import com.example.ui.components.ChannelInfoBottomSheet
 import com.example.ui.components.MiniPlayerBar
+import com.example.ui.components.PhoneAccountDialog
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.EpgScreen
 import com.example.ui.screens.FavoritesScreen
@@ -261,6 +267,58 @@ fun VortexTvApp(
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     var pendingFileCallback by remember { mutableStateOf<((Uri, String) -> Unit)?>(null) }
+    var showPhoneAccountDialog by remember { mutableStateOf(false) }
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    var pendingImportParams by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val json = pendingExportJson
+        pendingExportJson = null
+        if (uri != null && !json.isNullOrBlank()) {
+            coroutineScope.launch {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("No se pudo escribir el archivo.")
+                }.onSuccess {
+                    snackbarHostState.showSnackbar("Respaldo cifrado guardado (.vortex).")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar(err.localizedMessage ?: "No se pudo guardar el respaldo.")
+                }
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val params = pendingImportParams
+        pendingImportParams = null
+        if (uri != null && params != null) {
+            coroutineScope.launch {
+                val rawJson = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        .orEmpty()
+                }.getOrDefault("")
+                if (rawJson.isBlank()) {
+                    snackbarHostState.showSnackbar("El archivo seleccionado está vacío.")
+                } else {
+                    val res = viewModel.importPhoneBackupEnvelope(
+                        envelopeJson = rawJson,
+                        countryCode = params.first,
+                        rawPhone = params.second,
+                        pin = params.third
+                    )
+                    res.onSuccess { showPhoneAccountDialog = false }
+                        .onFailure { err ->
+                            snackbarHostState.showSnackbar(err.message ?: "No se pudo abrir el respaldo.")
+                        }
+                }
+            }
+        }
+    }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -281,6 +339,20 @@ fun VortexTvApp(
             }
         } else {
             pendingFileCallback = null
+        }
+    }
+
+    fun openMagnetExternally(magnetUri: String) {
+        if (magnetUri.isBlank()) return
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(magnetUri)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("No hay ninguna aplicación de torrents instalada para abrir el enlace magnet.")
+            }
         }
     }
 
@@ -473,6 +545,70 @@ fun VortexTvApp(
                                         )
                                     }
                                 }
+                            } else if (uiState.phoneAccount != null) {
+                                val phoneAcct = uiState.phoneAccount!!
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PhoneAndroid,
+                                        contentDescription = null,
+                                        tint = ElectricBlue,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = phoneAcct.displayName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = phoneAcct.phoneE164,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = ElectricBlue,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "${phoneAcct.savedPlaylistsCount} listas M3U • ${phoneAcct.savedAddonsCount} addons",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            coroutineScope.launch { drawerState.close() }
+                                            showPhoneAccountDialog = true
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("drawer_phone_backup_button"),
+                                        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.55f))
+                                    ) {
+                                        Text("Respaldar", style = MaterialTheme.typography.labelSmall, color = ElectricBlue)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { viewModel.signOutPhoneAccount() },
+                                        modifier = Modifier.testTag("drawer_phone_sign_out_button"),
+                                        border = BorderStroke(1.dp, CrimsonRed.copy(alpha = 0.55f))
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                                            contentDescription = "Cerrar sesión",
+                                            tint = CrimsonRed,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
                             } else {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -486,7 +622,7 @@ fun VortexTvApp(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Modo local (este dispositivo)",
+                                            text = "Sin cuenta activa",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = Color.White,
                                             fontWeight = FontWeight.Bold,
@@ -494,17 +630,38 @@ fun VortexTvApp(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = if (isFirebaseReady) {
-                                                "Conecta tu Gmail para sincronizar entre dispositivos"
-                                            } else {
-                                                "Tus listas y addons se guardan en este dispositivo"
-                                            },
+                                            text = "Regístrate con tu celular para no perder listas ni addons.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                }
+                                Button(
+                                    onClick = {
+                                        coroutineScope.launch { drawerState.close() }
+                                        showPhoneAccountDialog = true
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ElectricBlue,
+                                        contentColor = ObsidianBlack
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("drawer_phone_auth_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PhoneAndroid,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Iniciar sesión / Registrarse",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
                                 if (isFirebaseReady) {
                                     OutlinedButton(
@@ -626,6 +783,18 @@ fun VortexTvApp(
                             }
                         },
                         actions = {
+                            if (!isSignedIn) {
+                                IconButton(
+                                    onClick = { showPhoneAccountDialog = true },
+                                    modifier = Modifier.testTag("top_phone_account_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AccountCircle,
+                                        contentDescription = "Cuenta de celular",
+                                        tint = if (uiState.phoneAccount != null) ElectricBlue else CrimsonRed
+                                    )
+                                }
+                            }
                             IconButton(
                                 onClick = { navigateTo(AppDestination.SEARCH) },
                                 modifier = Modifier.testTag("top_search_button")
@@ -705,6 +874,7 @@ fun VortexTvApp(
                         HomeScreen(
                             uiState = uiState,
                             activeChannelId = playerState.activeChannel?.id,
+                            isGoogleSignedIn = isSignedIn,
                             onPlayChannel = { channel -> openChannelOrVod(channel) },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onShowChannelInfo = viewModel::showChannelInfo,
@@ -726,7 +896,20 @@ fun VortexTvApp(
                                     )
                                 )
                             },
-                            onOpenHistory = { navigateTo(AppDestination.HISTORY) }
+                            onOpenHistory = { navigateTo(AppDestination.HISTORY) },
+                            onOpenPhoneAuth = { showPhoneAccountDialog = true },
+                            onResumeVod = { progress ->
+                                viewModel.resumeVodFromProgress(
+                                    progress = progress,
+                                    onOpenDetail = {
+                                        navController.navigate(AppDestination.VOD_DETAIL.route) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onOpenPlayer = { navigateTo(AppDestination.PLAYER) }
+                                )
+                            },
+                            onRemoveVodProgress = viewModel::deleteVodWatchHistoryItem
                         )
                     }
 
@@ -775,7 +958,20 @@ fun VortexTvApp(
                                         launchSingleTop = true
                                     }
                                 }
-                            }
+                            },
+                            onResumeProgress = { progress ->
+                                viewModel.resumeVodFromProgress(
+                                    progress = progress,
+                                    onOpenDetail = {
+                                        navController.navigate(AppDestination.VOD_DETAIL.route) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onOpenPlayer = { navigateTo(AppDestination.PLAYER) }
+                                )
+                            },
+                            onRemoveProgress = viewModel::deleteVodWatchHistoryItem,
+                            onSaveTorrentBridge = viewModel::saveTorrentBridgeConfig
                         )
                     }
 
@@ -783,15 +979,32 @@ fun VortexTvApp(
                         VodDetailScreen(
                             vodState = uiState.vodDetail,
                             addons = uiState.addons,
+                            torrentBridgeConfig = uiState.torrentBridgeConfig,
                             onBack = { navController.popBackStack() },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onSelectSeason = viewModel::selectVodSeason,
                             onSelectEpisode = viewModel::loadVodEpisodeStreams,
                             onPlaySource = { source ->
-                                viewModel.playVodSource(source) {
-                                    navigateTo(AppDestination.PLAYER)
-                                }
+                                viewModel.playVodSource(
+                                    source = source,
+                                    resumePositionMs = 0L,
+                                    onNeedsBridgeOrMagnet = { src ->
+                                        if (src.magnetUri.isNotBlank()) {
+                                            openMagnetExternally(src.magnetUri)
+                                        }
+                                    },
+                                    onOpenPlayer = { navigateTo(AppDestination.PLAYER) }
+                                )
                             },
+                            onResumeProgress = { progress ->
+                                viewModel.resumeVodFromProgress(
+                                    progress = progress,
+                                    onOpenDetail = {},
+                                    onOpenPlayer = { navigateTo(AppDestination.PLAYER) }
+                                )
+                            },
+                            onOpenMagnet = ::openMagnetExternally,
+                            onSaveTorrentBridge = viewModel::saveTorrentBridgeConfig,
                             onRefreshStreams = viewModel::refreshVodAddonStreams,
                             onInstallAddon = viewModel::installAddon
                         )
@@ -850,7 +1063,20 @@ fun VortexTvApp(
                             uiState = uiState,
                             activeChannelId = playerState.activeChannel?.id,
                             onPlayChannel = { channel -> openChannelOrVod(channel) },
-                            onClearHistory = viewModel::clearHistory
+                            onClearHistory = viewModel::clearHistory,
+                            onResumeVod = { progress ->
+                                viewModel.resumeVodFromProgress(
+                                    progress = progress,
+                                    onOpenDetail = {
+                                        navController.navigate(AppDestination.VOD_DETAIL.route) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onOpenPlayer = { navigateTo(AppDestination.PLAYER) }
+                                )
+                            },
+                            onDeleteVodItem = viewModel::deleteVodWatchHistoryItem,
+                            onClearVodHistory = viewModel::clearVodWatchHistory
                         )
                     }
 
@@ -891,6 +1117,33 @@ fun VortexTvApp(
             onDismiss = { viewModel.showChannelInfo(null) },
             onPlay = { openChannelOrVod(info.channel) },
             onToggleFavorite = { viewModel.toggleFavorite(info.channel) }
+        )
+    }
+
+    if (showPhoneAccountDialog) {
+        PhoneAccountDialog(
+            activeProfile = uiState.phoneAccount,
+            onDismiss = { showPhoneAccountDialog = false },
+            onRegister = viewModel::registerPhoneAccount,
+            onSignIn = viewModel::signInPhoneAccount,
+            onSignOut = viewModel::signOutPhoneAccount,
+            onRequestExportBackup = { pin ->
+                coroutineScope.launch {
+                    viewModel.exportPhoneBackupEnvelope(pin)
+                        .onSuccess { json ->
+                            pendingExportJson = json
+                            val digits = uiState.phoneAccount?.phoneE164?.filter { it.isDigit() }.orEmpty().takeLast(6)
+                            exportBackupLauncher.launch("vortextv_${digits}.vortex")
+                        }
+                        .onFailure { err ->
+                            snackbarHostState.showSnackbar(err.message ?: "No se pudo generar el respaldo.")
+                        }
+                }
+            },
+            onRequestImportBackup = { cc, rawPhone, pin ->
+                pendingImportParams = Triple(cc, rawPhone, pin)
+                importBackupLauncher.launch(arrayOf("*/*"))
+            }
         )
     }
 }

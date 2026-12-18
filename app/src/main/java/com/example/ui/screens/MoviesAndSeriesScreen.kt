@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -78,11 +79,15 @@ import com.example.model.AddonMediaItem
 import com.example.model.AddonPlatform
 import com.example.model.Channel
 import com.example.model.ChannelWithEpg
+import com.example.model.DebridProvider
 import com.example.model.EditorialCarousel
 import com.example.model.InstalledAddon
+import com.example.model.VodWatchProgress
 import com.example.ui.MainUiState
 import com.example.ui.MoviesSeriesFilter
 import com.example.ui.components.ChannelGridCard
+import com.example.ui.components.ContinueWatchingVodCard
+import com.example.ui.components.TorrentBridgeDialog
 import com.example.ui.components.tvFocusOutline
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
@@ -108,10 +113,14 @@ fun MoviesAndSeriesScreen(
     onDeleteAddon: (Long) -> Unit,
     onRefreshAddons: () -> Unit,
     onOpenAddonMedia: (AddonMediaItem) -> Unit,
+    onResumeProgress: (VodWatchProgress) -> Unit = {},
+    onRemoveProgress: (String) -> Unit = {},
+    onSaveTorrentBridge: (String, DebridProvider, String?) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     var showAddAddonDialog by remember { mutableStateOf(false) }
     var showManageAddonsSheet by remember { mutableStateOf(false) }
+    var showBridgeDialog by remember { mutableStateOf(false) }
 
     val moviesCount = uiState.vodMoviesCount
     val seriesCount = uiState.vodSeriesCount
@@ -285,6 +294,46 @@ fun MoviesAndSeriesScreen(
                     }
                 }
 
+                // Seguir viendo row when user has watched movies/series
+                if (!isSearching && uiState.vodWatchHistory.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "vod_continue_watching_section") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Seguir viendo",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = ElectricBlue,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Continúa justo donde dejaste tu película o capítulo",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(
+                                    items = uiState.vodWatchHistory.take(15),
+                                    key = { "cw_${it.mediaKey}" }
+                                ) { progress ->
+                                    ContinueWatchingVodCard(
+                                        progress = progress,
+                                        onContinueClick = { onResumeProgress(progress) },
+                                        onRemoveClick = { onRemoveProgress(progress.mediaKey) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Curated Editorial Carousels when browsing
                 if (!isSearching && uiState.editorialCarousels.isNotEmpty()) {
                     items(
@@ -430,8 +479,23 @@ fun MoviesAndSeriesScreen(
                 showManageAddonsSheet = false
                 showAddAddonDialog = true
             },
+            onOpenTorrentBridge = {
+                showManageAddonsSheet = false
+                showBridgeDialog = true
+            },
             onToggleEnabled = onToggleAddonEnabled,
             onDelete = onDeleteAddon
+        )
+    }
+
+    if (showBridgeDialog) {
+        TorrentBridgeDialog(
+            currentConfig = uiState.torrentBridgeConfig,
+            onDismiss = { showBridgeDialog = false },
+            onSave = { torrUrl, provider, token ->
+                showBridgeDialog = false
+                onSaveTorrentBridge(torrUrl, provider, token)
+            }
         )
     }
 }
@@ -652,6 +716,7 @@ private fun ManageAddonsBottomSheet(
     addons: List<InstalledAddon>,
     onDismiss: () -> Unit,
     onAddNew: () -> Unit,
+    onOpenTorrentBridge: () -> Unit,
     onToggleEnabled: (Long, Boolean) -> Unit,
     onDelete: (Long) -> Unit
 ) {
@@ -686,6 +751,18 @@ private fun ManageAddonsBottomSheet(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Nuevo", fontWeight = FontWeight.Bold)
                 }
+            }
+
+            OutlinedButton(
+                onClick = onOpenTorrentBridge,
+                border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("manage_addons_bridge_button")
+            ) {
+                Icon(Icons.Filled.Settings, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Configurar TorrServer / Debrid (P2P)", color = ElectricBlue)
             }
 
             HorizontalDivider(color = NavyOutline)

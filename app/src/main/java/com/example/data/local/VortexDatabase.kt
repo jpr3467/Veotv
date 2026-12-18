@@ -13,9 +13,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ChannelEntity::class,
         EpgProgramEntity::class,
         WatchHistoryEntity::class,
-        AddonEntity::class
+        AddonEntity::class,
+        VodWatchProgressEntity::class,
+        PhoneAccountEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class VortexDatabase : RoomDatabase() {
@@ -24,6 +26,8 @@ abstract class VortexDatabase : RoomDatabase() {
     abstract fun epgDao(): EpgDao
     abstract fun watchHistoryDao(): WatchHistoryDao
     abstract fun addonDao(): AddonDao
+    abstract fun vodWatchProgressDao(): VodWatchProgressDao
+    abstract fun phoneAccountDao(): PhoneAccountDao
 
     companion object {
         @Volatile
@@ -57,6 +61,54 @@ abstract class VortexDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `vod_watch_progress` (
+                        `mediaKey` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `mediaType` TEXT NOT NULL,
+                        `posterUrl` TEXT NOT NULL,
+                        `backgroundUrl` TEXT NOT NULL,
+                        `releaseInfo` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `addonDbId` INTEGER NOT NULL,
+                        `addonMediaId` TEXT NOT NULL,
+                        `addonName` TEXT NOT NULL,
+                        `m3uChannelId` INTEGER NOT NULL,
+                        `episodeId` TEXT NOT NULL,
+                        `episodeSeason` INTEGER NOT NULL,
+                        `episodeNumber` INTEGER NOT NULL,
+                        `episodeTitle` TEXT NOT NULL,
+                        `lastStreamUrl` TEXT NOT NULL,
+                        `lastSourceBadge` TEXT NOT NULL,
+                        `positionMs` INTEGER NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `updatedAtMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`mediaKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_vod_watch_progress_updatedAtMillis` ON `vod_watch_progress` (`updatedAtMillis`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `phone_accounts` (
+                        `phoneE164` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `pinSalt` TEXT NOT NULL,
+                        `pinHash` TEXT NOT NULL,
+                        `encryptedVaultJson` TEXT NOT NULL,
+                        `createdAtMillis` INTEGER NOT NULL,
+                        `updatedAtMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`phoneE164`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_phone_accounts_updatedAtMillis` ON `phone_accounts` (`updatedAtMillis`)")
+            }
+        }
+
         fun getInstance(context: Context): VortexDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -64,10 +116,11 @@ abstract class VortexDatabase : RoomDatabase() {
                     VortexDatabase::class.java,
                     "vortextv_db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }
         }
     }
 }
+

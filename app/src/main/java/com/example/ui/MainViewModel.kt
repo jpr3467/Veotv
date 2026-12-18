@@ -9,18 +9,23 @@ import com.example.data.cloud.CloudSyncStatus
 import com.example.data.cloud.FirebaseAvailability
 import com.example.data.repository.AddonCatalogBundle
 import com.example.data.repository.IptvRepository
+import com.example.data.repository.PhoneAccountRepository
 import com.example.data.repository.PlayableStream
 import com.example.model.AddonEpisode
 import com.example.model.AddonMediaItem
 import com.example.model.AddonPlatform
 import com.example.model.Channel
 import com.example.model.ChannelWithEpg
+import com.example.model.DebridProvider
 import com.example.model.EditorialCarousel
 import com.example.model.EpgProgram
 import com.example.model.InstalledAddon
+import com.example.model.PhoneAccountProfile
 import com.example.model.Playlist
 import com.example.model.StreamCategory
+import com.example.model.TorrentBridgeConfig
 import com.example.model.VodSourceOption
+import com.example.model.VodWatchProgress
 import com.example.model.WatchHistoryItem
 import com.example.parser.M3uTitleCleaner
 import com.example.player.PlayerUiState
@@ -84,6 +89,7 @@ data class VodDetailUiState(
     val isLoadingMeta: Boolean = false,
     val isLoadingStreams: Boolean = false,
     val torrentOnlyCount: Int = 0,
+    val savedProgress: VodWatchProgress? = null,
     val errorMessage: String? = null
 )
 
@@ -102,6 +108,7 @@ data class MainUiState(
     val moviesSeriesQuery: String = "",
     val favoriteChannels: List<ChannelWithEpg> = emptyList(),
     val watchHistory: List<WatchHistoryItem> = emptyList(),
+    val vodWatchHistory: List<VodWatchProgress> = emptyList(),
     val quickSwitcherChannels: List<ChannelWithEpg> = emptyList(),
     val categoryCounts: Map<StreamCategory, Int> = emptyMap(),
     val selectedCategory: StreamCategory? = null,
@@ -117,7 +124,9 @@ data class MainUiState(
     val hasMoreAddonCatalog: Boolean = false,
     val isLoadingAddonCatalog: Boolean = false,
     val vodDetail: VodDetailUiState = VodDetailUiState(),
-    val cloudSyncStatus: CloudSyncStatus = CloudSyncStatus.Idle
+    val cloudSyncStatus: CloudSyncStatus = CloudSyncStatus.Idle,
+    val phoneAccount: PhoneAccountProfile? = null,
+    val torrentBridgeConfig: TorrentBridgeConfig = TorrentBridgeConfig()
 )
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -128,6 +137,7 @@ class MainViewModel(
 ) : ViewModel() {
 
     private val repository = IptvRepository(appContext)
+    private val phoneAccountRepo = PhoneAccountRepository(appContext, repository)
     private val cloudSync: CloudSyncRepository? = if (
         currentUserId.isNotBlank() && FirebaseAvailability.isReady(appContext)
     ) {
@@ -154,10 +164,13 @@ class MainViewModel(
     private val _addonCatalogSkip = MutableStateFlow(0)
     private val _vodDetail = MutableStateFlow(VodDetailUiState())
     private val _cloudSyncStatus = MutableStateFlow<CloudSyncStatus>(CloudSyncStatus.Idle)
+    private val _torrentBridgeConfig = MutableStateFlow(repository.getTorrentBridgeConfig())
 
     private var vodLoadJob: Job? = null
     private var catalogRefreshJob: Job? = null
     private var cloudSyncJob: Job? = null
+    private var activeVodRecord: ActiveVodRecord? = null
+    private var lastVaultSyncAtMs: Long = 0L
 
     val playerState: StateFlow<PlayerUiState> = playerController.uiState
 
@@ -239,14 +252,23 @@ class MainViewModel(
         VodExtraMeta(mCount, sCount, carousels, liveMatches)
     }
 
+    private val historyCombinedFlow = combine(
+        repository.observeWatchHistory(),
+        repository.observeVodWatchHistory(),
+        phoneAccountRepo.activeProfile,
+        _torrentBridgeConfig
+    ) { liveHistory, vodHistory, phoneProfile, bridgeCfg ->
+        AccountAndHistorySnapshot(liveHistory, vodHistory, phoneProfile, bridgeCfg)
+    }
+
     private val pagedListsFlow = combine(
         liveChannelsPagedFlow,
         moviesSeriesPagedFlow,
         searchPagedFlow,
         repository.observeQuickSwitcherChannels(80),
-        repository.observeWatchHistory()
-    ) { live, moviesSeries, search, switcher, history ->
-        PagedLists(live, moviesSeries, search, switcher, history)
+        historyCombinedFlow
+    ) { live, moviesSeries, search, switcher, acctHist ->
+        PagedLists(live, moviesSeries, search, switcher, acctHist)
     }
 
     private val addonsCombinedFlow = combine(
@@ -317,7 +339,8 @@ class MainViewModel(
             moviesSeriesFilter = filters.moviesSeriesFilter,
             moviesSeriesQuery = filters.moviesSeriesQuery,
             favoriteChannels = enrichList(meta.favorites),
-            watchHistory = paged.history,
+            watchHistory = paged.accountAndHistory.liveHistory,
+            vodWatchHistory = paged.accountAndHistory.vodHistory,
             quickSwitcherChannels = enrichList(paged.switcher),
             categoryCounts = meta.categoryCounts,
             selectedCategory = filters.selectedCategory,
@@ -333,7 +356,9 @@ class MainViewModel(
             hasMoreAddonCatalog = bundle.hasMore,
             isLoadingAddonCatalog = extra.addonSnapshot.isLoadingCatalog,
             vodDetail = extra.addonSnapshot.vodDetail,
-            cloudSyncStatus = extra.addonSnapshot.cloudSyncStatus
+            cloudSyncStatus = extra.addonSnapshot.cloudSyncStatus,
+            phoneAccount = paged.accountAndHistory.phoneProfile,
+            torrentBridgeConfig = paged.accountAndHistory.bridgeConfig
         )
     }
         .flowOn(Dispatchers.Default)
@@ -344,6 +369,12 @@ class MainViewModel(
         )
 
     init {
+        playerController.onVodProgressUpdate = { snap ->
+            persistVodProgressFromSnapshot(snap)
+        }
+        viewModelScope.launch {
+            phoneAccountRepo.loadInitialSession()
+        }
         if (currentUserId.isNotBlank() && cloudSync != null) {
             syncWithCloud(showFeedback = false)
         }
@@ -648,10 +679,14 @@ class MainViewModel(
     fun openVodFromChannel(channel: Channel, onOpenDetail: () -> Unit) {
         val isSeries = channel.category == StreamCategory.SERIES ||
             channel.maskedStreamUrl.contains("/series/", ignoreCase = true)
+        val mediaType = if (isSeries) "series" else "movie"
         val cleaned = M3uTitleCleaner.clean(channel.name)
+        val initialTitle = cleaned.title.ifBlank { channel.name }
+        val channelMediaKey = buildVodMediaKey(mediaType, null, initialTitle, channel.id)
+
         _vodDetail.value = VodDetailUiState(
-            title = cleaned.title.ifBlank { channel.name },
-            mediaType = if (isSeries) "series" else "movie",
+            title = initialTitle,
+            mediaType = mediaType,
             posterUrl = channel.logoUrl,
             backgroundUrl = channel.logoUrl,
             releaseInfo = listOfNotNull(cleaned.year, channel.rawGroupTitle.takeIf { it.isNotBlank() }).joinToString(" • "),
@@ -663,6 +698,11 @@ class MainViewModel(
 
         vodLoadJob?.cancel()
         vodLoadJob = viewModelScope.launch {
+            val savedByChannel = repository.getVodWatchProgress(channelMediaKey)
+            if (savedByChannel != null) {
+                _vodDetail.update { it.copy(savedProgress = savedByChannel) }
+            }
+
             val m3uPlayable = repository.resolvePlayableStream(channel.id)
             val m3uSource = m3uPlayable?.let {
                 VodSourceOption(
@@ -693,11 +733,14 @@ class MainViewModel(
                 return@launch
             }
 
+            val addonMediaKey = buildVodMediaKey(matchedAddonItem.type, matchedAddonItem.id, matchedAddonItem.title, channel.id)
+            val savedProgress = repository.getVodWatchProgress(addonMediaKey) ?: savedByChannel
+
             val meta = repository.loadAddonMeta(
                 addonDbId = matchedAddonItem.addonDbId,
                 type = matchedAddonItem.type,
                 mediaId = matchedAddonItem.id,
-                activeSeason = cleaned.season ?: 1
+                activeSeason = savedProgress?.episodeSeason?.takeIf { it > 0 } ?: cleaned.season ?: 1
             ).getOrNull()
 
             val fallbackDesc = if (meta?.description.isNullOrBlank() && matchedAddonItem.description.isNotBlank()) {
@@ -713,12 +756,12 @@ class MainViewModel(
 
             val episodes = meta?.episodes.orEmpty()
             val targetEpisode = if (matchedAddonItem.type == "series" && episodes.isNotEmpty()) {
-                if (cleaned.season != null && cleaned.episode != null) {
-                    episodes.firstOrNull { it.season == cleaned.season && it.episode == cleaned.episode }
-                        ?: episodes.first()
-                } else {
-                    episodes.first()
-                }
+                episodes.firstOrNull { savedProgress != null && it.id == savedProgress.episodeId }
+                    ?: episodes.firstOrNull { savedProgress != null && it.season == savedProgress.episodeSeason && it.episode == savedProgress.episodeNumber }
+                    ?: if (cleaned.season != null && cleaned.episode != null) {
+                        episodes.firstOrNull { it.season == cleaned.season && it.episode == cleaned.episode }
+                    } else null
+                    ?: episodes.first()
             } else null
 
             _vodDetail.update { state ->
@@ -733,6 +776,7 @@ class MainViewModel(
                     episodes = episodes,
                     selectedSeason = targetEpisode?.season ?: episodes.firstOrNull()?.season ?: 1,
                     selectedEpisode = targetEpisode,
+                    savedProgress = savedProgress,
                     isLoadingMeta = false
                 )
             }
@@ -746,8 +790,9 @@ class MainViewModel(
         }
     }
 
-    fun openVodFromAddon(item: AddonMediaItem, onOpenDetail: () -> Unit) {
+    fun openVodFromAddon(item: AddonMediaItem, preferredEpisodeId: String? = null, onOpenDetail: () -> Unit) {
         val initialSpanishDesc = if (repository.looksAlreadySpanish(item.description)) item.description else ""
+        val mediaKey = buildVodMediaKey(item.type, item.id, item.title, 0L)
         _vodDetail.value = VodDetailUiState(
             title = item.title,
             mediaType = item.type,
@@ -763,9 +808,23 @@ class MainViewModel(
 
         vodLoadJob?.cancel()
         vodLoadJob = viewModelScope.launch {
-            val meta = repository.loadAddonMeta(item.addonDbId, item.type, item.id).getOrNull()
+            val savedProgress = repository.getVodWatchProgress(mediaKey)
+            val meta = repository.loadAddonMeta(
+                addonDbId = item.addonDbId,
+                type = item.type,
+                mediaId = item.id,
+                activeSeason = savedProgress?.episodeSeason?.takeIf { it > 0 } ?: 1
+            ).getOrNull()
             val episodes = meta?.episodes.orEmpty()
-            val firstEpisode = if (item.type == "series") episodes.firstOrNull() else null
+            val targetEpisode = if (item.type == "series" && episodes.isNotEmpty()) {
+                val wantedId = preferredEpisodeId ?: savedProgress?.episodeId
+                episodes.firstOrNull { !wantedId.isNullOrBlank() && it.id == wantedId }
+                    ?: episodes.firstOrNull {
+                        savedProgress != null && savedProgress.episodeSeason > 0 &&
+                            it.season == savedProgress.episodeSeason && it.episode == savedProgress.episodeNumber
+                    }
+                    ?: episodes.first()
+            } else null
 
             val localizedDesc = meta?.description.orEmpty().ifBlank {
                 if (item.description.isNotBlank()) {
@@ -786,13 +845,14 @@ class MainViewModel(
                     description = localizedDesc.ifBlank { state.description },
                     genres = localizedGenres,
                     episodes = episodes,
-                    selectedSeason = firstEpisode?.season ?: 1,
-                    selectedEpisode = firstEpisode,
+                    selectedSeason = targetEpisode?.season ?: 1,
+                    selectedEpisode = targetEpisode,
+                    savedProgress = savedProgress,
                     isLoadingMeta = false
                 )
             }
 
-            val targetId = firstEpisode?.id ?: item.id
+            val targetId = targetEpisode?.id ?: item.id
             fetchAndMergeAddonStreams(
                 mediaType = item.type,
                 targetId = targetId,
@@ -887,23 +947,29 @@ class MainViewModel(
                         opt.qualityTag.takeIf { it.isNotBlank() },
                         opt.languageHint.takeIf { it.isNotBlank() }
                     )
+                    val uniqueKey = opt.streamUrl.ifBlank { opt.magnetUri }
                     VodSourceOption(
-                        id = "addon_${idx}_${opt.streamUrl.hashCode()}",
+                        id = "addon_${idx}_${uniqueKey.hashCode()}",
                         title = opt.title,
                         details = opt.subtitleInfo,
                         streamUrl = opt.streamUrl,
                         headers = opt.headers,
                         sourceBadge = badgeParts.joinToString(" • "),
                         externalSubtitles = opt.externalSubtitles,
-                        isFromM3u = false
+                        isFromM3u = false,
+                        isTorrentP2P = opt.isTorrentP2P,
+                        infoHash = opt.infoHash,
+                        fileIdx = opt.fileIdx,
+                        magnetUri = opt.magnetUri
                     )
                 }
-                val combined = (baseList + addonSources).distinctBy { it.streamUrl }
+                val combined = (baseList + addonSources).distinctBy { it.streamUrl.ifBlank { it.magnetUri } }
+                val directHttpCount = combined.count { !it.isTorrentP2P && it.streamUrl.startsWith("http", true) }
                 val message = when {
-                    combined.isNotEmpty() -> null
-                    result.torrentOnlyCount > 0 ->
-                        "Tus addons devolvieron ${result.torrentOnlyCount} enlaces P2P (torrent) sin servidor HTTP/Debrid directo. Usa un addon HTTP como Nuvio o configura Debrid."
-                    else -> "Ningún addon activo devolvió enlaces reproducibles para este título."
+                    combined.isEmpty() -> "Ningún addon activo devolvió enlaces reproducibles para este título."
+                    directHttpCount == 0 && result.torrentOnlyCount > 0 ->
+                        "Estas ${result.torrentOnlyCount} fuentes son P2P (torrent). Configura TorrServer o Debrid (Real-Debrid / TorBox / AllDebrid), ábrelas en app externa o agrega un addon HTTP como Nuvio."
+                    else -> null
                 }
                 _vodDetail.update {
                     it.copy(
@@ -928,74 +994,314 @@ class MainViewModel(
             }
     }
 
-    fun playVodSource(source: VodSourceOption, onOpenPlayer: () -> Unit) {
+    fun playVodSource(
+        source: VodSourceOption,
+        resumePositionMs: Long = 0L,
+        onNeedsBridgeOrMagnet: (VodSourceOption) -> Unit = {},
+        onOpenPlayer: () -> Unit
+    ) {
         val detail = _vodDetail.value
         val ep = detail.selectedEpisode
-        val epLabel = ep?.let { "T${it.season}:E${it.episode} • ${it.title}" }.orEmpty()
-        val channel = detail.m3uChannel ?: Channel(
-            id = -(detail.addonMediaItem?.id ?: detail.title).hashCode().toLong().let { if (it == 0L) 1L else it },
-            playlistId = -1L,
-            name = detail.title,
-            tvgId = detail.addonMediaItem?.id.orEmpty(),
-            tvgName = detail.title,
-            logoUrl = detail.posterUrl,
-            rawGroupTitle = source.sourceBadge,
-            category = if (detail.mediaType == "series") StreamCategory.SERIES else StreamCategory.PELICULAS,
-            maskedStreamUrl = source.sourceBadge,
-            language = "",
-            country = "",
-            isFavorite = false,
-            isFeatured = false,
-            sortOrder = 0
-        )
+        viewModelScope.launch {
+            val resolvedSource = if (source.isTorrentP2P) {
+                val bridgeRes = repository.resolveTorrentSourceToHttp(source)
+                bridgeRes.getOrElse { err ->
+                    if (source.magnetUri.isNotBlank()) {
+                        onNeedsBridgeOrMagnet(source)
+                    } else {
+                        _importFeedback.update {
+                            it.copy(errorMessage = err.message ?: "Fuente P2P sin TorrServer o Debrid configurado.")
+                        }
+                    }
+                    return@launch
+                }
+            } else {
+                source
+            }
 
-        val playable = PlayableStream(
-            channel = channel,
-            streamUrl = source.streamUrl,
-            headers = source.headers,
-            externalSubtitles = source.externalSubtitles,
-            isVod = true,
-            overview = ep?.overview?.ifBlank { detail.description } ?: detail.description,
-            seasonEpisodeLabel = epLabel,
-            sourceLabel = source.sourceBadge
-        )
+            if (resolvedSource.streamUrl.isBlank()) {
+                _importFeedback.update {
+                    it.copy(errorMessage = "Esta fuente no tiene una URL de video válida.")
+                }
+                return@launch
+            }
 
-        playerController.playStream(
-            stream = playable,
-            epgPrograms = emptyList(),
-            vodSources = detail.sources,
-            episodes = detail.episodes,
-            activeEpisodeId = ep?.id
-        )
+            val epLabel = ep?.let { "T${it.season}:E${it.episode} • ${it.title}" }.orEmpty()
+            val channel = detail.m3uChannel ?: Channel(
+                id = -(detail.addonMediaItem?.id ?: detail.title).hashCode().toLong().let { if (it == 0L) 1L else it },
+                playlistId = -1L,
+                name = detail.title,
+                tvgId = detail.addonMediaItem?.id.orEmpty(),
+                tvgName = detail.title,
+                logoUrl = detail.posterUrl,
+                rawGroupTitle = resolvedSource.sourceBadge,
+                category = if (detail.mediaType == "series") StreamCategory.SERIES else StreamCategory.PELICULAS,
+                maskedStreamUrl = resolvedSource.sourceBadge,
+                language = "",
+                country = "",
+                isFavorite = false,
+                isFeatured = false,
+                sortOrder = 0
+            )
 
-        detail.m3uChannel?.let { m3u ->
-            viewModelScope.launch {
-                repository.recordWatchHistory(m3u.id, m3u.playlistId)
+            val mediaKey = buildVodMediaKey(
+                mediaType = detail.mediaType,
+                addonMediaId = detail.addonMediaItem?.id,
+                title = detail.title,
+                m3uChannelId = detail.m3uChannel?.id ?: 0L
+            )
+            activeVodRecord = ActiveVodRecord(
+                mediaKey = mediaKey,
+                title = detail.title,
+                mediaType = detail.mediaType,
+                posterUrl = detail.posterUrl,
+                backgroundUrl = detail.backgroundUrl,
+                releaseInfo = detail.releaseInfo,
+                description = detail.description,
+                addonDbId = detail.addonMediaItem?.addonDbId ?: -1L,
+                addonMediaId = detail.addonMediaItem?.id.orEmpty(),
+                addonName = detail.addonMediaItem?.addonName.orEmpty(),
+                m3uChannelId = detail.m3uChannel?.id ?: 0L,
+                episode = ep,
+                streamUrl = resolvedSource.streamUrl,
+                sourceBadge = resolvedSource.sourceBadge
+            )
+
+            val playable = PlayableStream(
+                channel = channel,
+                streamUrl = resolvedSource.streamUrl,
+                headers = resolvedSource.headers,
+                externalSubtitles = resolvedSource.externalSubtitles,
+                isVod = true,
+                overview = ep?.overview?.ifBlank { detail.description } ?: detail.description,
+                seasonEpisodeLabel = epLabel,
+                sourceLabel = resolvedSource.sourceBadge
+            )
+
+            playerController.playStream(
+                stream = playable,
+                epgPrograms = emptyList(),
+                vodSources = detail.sources,
+                episodes = detail.episodes,
+                activeEpisodeId = ep?.id,
+                resumePositionMs = resumePositionMs
+            )
+
+            saveInitialVodHistoryRecord(activeVodRecord!!, resumePositionMs)
+            detail.m3uChannel?.let { m3u ->
+                repository.recordWatchHistory(m3u.id, m3u.playlistId, resumePositionMs)
+            }
+            onOpenPlayer()
+        }
+    }
+
+    fun resumeVodFromProgress(
+        progress: VodWatchProgress,
+        onOpenDetail: () -> Unit,
+        onOpenPlayer: () -> Unit
+    ) {
+        viewModelScope.launch {
+            val m3uPlayable = if (progress.m3uChannelId > 0L) {
+                repository.resolvePlayableStream(progress.m3uChannelId)
+            } else null
+
+            val directUrl = progress.lastStreamUrl.takeIf {
+                it.startsWith("http://", true) || it.startsWith("https://", true)
+            } ?: m3uPlayable?.streamUrl.orEmpty()
+
+            if (directUrl.isNotBlank()) {
+                val mediaItem = if (progress.addonMediaId.isNotBlank()) {
+                    AddonMediaItem(
+                        id = progress.addonMediaId,
+                        type = progress.mediaType,
+                        title = progress.title,
+                        posterUrl = progress.posterUrl,
+                        backgroundUrl = progress.backgroundUrl,
+                        releaseInfo = progress.releaseInfo,
+                        description = progress.description,
+                        addonName = progress.addonName,
+                        addonDbId = progress.addonDbId
+                    )
+                } else null
+
+                val syntheticEp = if (progress.mediaType == "series" && progress.episodeId.isNotBlank()) {
+                    AddonEpisode(
+                        id = progress.episodeId,
+                        season = progress.episodeSeason.coerceAtLeast(1),
+                        episode = progress.episodeNumber.coerceAtLeast(1),
+                        title = progress.episodeTitle.ifBlank { "Episodio ${progress.episodeNumber}" },
+                        overview = "",
+                        thumbnailUrl = progress.posterUrl
+                    )
+                } else null
+
+                val channel = m3uPlayable?.channel ?: Channel(
+                    id = -(progress.addonMediaId.ifBlank { progress.title }).hashCode().toLong().let { if (it == 0L) 1L else it },
+                    playlistId = -1L,
+                    name = progress.title,
+                    tvgId = progress.addonMediaId,
+                    tvgName = progress.title,
+                    logoUrl = progress.posterUrl,
+                    rawGroupTitle = progress.lastSourceBadge,
+                    category = if (progress.mediaType == "series") StreamCategory.SERIES else StreamCategory.PELICULAS,
+                    maskedStreamUrl = progress.lastSourceBadge,
+                    language = "",
+                    country = "",
+                    isFavorite = false,
+                    isFeatured = false,
+                    sortOrder = 0
+                )
+
+                val resumedSource = VodSourceOption(
+                    id = "resume_${directUrl.hashCode()}",
+                    title = progress.title,
+                    details = progress.lastSourceBadge,
+                    streamUrl = directUrl,
+                    headers = m3uPlayable?.headers.orEmpty(),
+                    sourceBadge = progress.lastSourceBadge.ifBlank { "Reanudar" },
+                    isFromM3u = progress.m3uChannelId > 0L
+                )
+
+                _vodDetail.value = VodDetailUiState(
+                    title = progress.title,
+                    mediaType = progress.mediaType,
+                    posterUrl = progress.posterUrl,
+                    backgroundUrl = progress.backgroundUrl.ifBlank { progress.posterUrl },
+                    releaseInfo = progress.releaseInfo,
+                    description = progress.description,
+                    m3uChannel = m3uPlayable?.channel,
+                    addonMediaItem = mediaItem,
+                    selectedSeason = syntheticEp?.season ?: 1,
+                    selectedEpisode = syntheticEp,
+                    sources = listOf(resumedSource),
+                    savedProgress = progress
+                )
+
+                activeVodRecord = ActiveVodRecord(
+                    mediaKey = progress.mediaKey,
+                    title = progress.title,
+                    mediaType = progress.mediaType,
+                    posterUrl = progress.posterUrl,
+                    backgroundUrl = progress.backgroundUrl,
+                    releaseInfo = progress.releaseInfo,
+                    description = progress.description,
+                    addonDbId = progress.addonDbId,
+                    addonMediaId = progress.addonMediaId,
+                    addonName = progress.addonName,
+                    m3uChannelId = progress.m3uChannelId,
+                    episode = syntheticEp,
+                    streamUrl = directUrl,
+                    sourceBadge = progress.lastSourceBadge
+                )
+
+                val epLabel = syntheticEp?.let { "T${it.season}:E${it.episode} • ${it.title}" }.orEmpty()
+                playerController.playStream(
+                    stream = PlayableStream(
+                        channel = channel,
+                        streamUrl = directUrl,
+                        headers = m3uPlayable?.headers.orEmpty(),
+                        isVod = true,
+                        overview = progress.description,
+                        seasonEpisodeLabel = epLabel,
+                        sourceLabel = progress.lastSourceBadge
+                    ),
+                    epgPrograms = emptyList(),
+                    vodSources = listOf(resumedSource),
+                    episodes = listOfNotNull(syntheticEp),
+                    activeEpisodeId = syntheticEp?.id,
+                    resumePositionMs = progress.positionMs
+                )
+                onOpenPlayer()
+
+                // Hydrate episodes and fresh addon sources in background for switching later
+                if (mediaItem != null) {
+                    val meta = repository.loadAddonMeta(
+                        addonDbId = mediaItem.addonDbId,
+                        type = mediaItem.type,
+                        mediaId = mediaItem.id,
+                        activeSeason = progress.episodeSeason.coerceAtLeast(1)
+                    ).getOrNull()
+                    if (meta != null) {
+                        val hydratedEp = if (progress.mediaType == "series") {
+                            meta.episodes.firstOrNull { it.id == progress.episodeId } ?: syntheticEp
+                        } else null
+                        _vodDetail.update {
+                            it.copy(
+                                description = meta.description.ifBlank { it.description },
+                                genres = meta.genres,
+                                episodes = meta.episodes,
+                                selectedEpisode = hydratedEp
+                            )
+                        }
+                        playerController.updateVodContext(
+                            vodSources = listOf(resumedSource),
+                            episodes = meta.episodes,
+                            overview = meta.description.ifBlank { progress.description }
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            if (progress.addonMediaId.isNotBlank()) {
+                val item = AddonMediaItem(
+                    id = progress.addonMediaId,
+                    type = progress.mediaType,
+                    title = progress.title,
+                    posterUrl = progress.posterUrl,
+                    backgroundUrl = progress.backgroundUrl,
+                    releaseInfo = progress.releaseInfo,
+                    description = progress.description,
+                    addonName = progress.addonName,
+                    addonDbId = progress.addonDbId
+                )
+                openVodFromAddon(item, preferredEpisodeId = progress.episodeId.takeIf { it.isNotBlank() }, onOpenDetail = onOpenDetail)
+            } else {
+                _importFeedback.update {
+                    it.copy(errorMessage = "Selecciona nuevamente una fuente para continuar \"${progress.title}\".")
+                }
             }
         }
-        onOpenPlayer()
     }
 
     fun switchVodSourceInPlayer(source: VodSourceOption) {
         val currentState = playerState.value
         val channel = currentState.activeChannel ?: return
-        val playable = PlayableStream(
-            channel = channel,
-            streamUrl = source.streamUrl,
-            headers = source.headers,
-            externalSubtitles = source.externalSubtitles,
-            isVod = true,
-            overview = currentState.mediaOverview,
-            seasonEpisodeLabel = currentState.seasonEpisodeLabel,
-            sourceLabel = source.sourceBadge
-        )
-        playerController.playStream(
-            stream = playable,
-            epgPrograms = emptyList(),
-            vodSources = currentState.vodSources,
-            episodes = currentState.episodes,
-            activeEpisodeId = currentState.activeEpisodeId
-        )
+        val resumeMs = currentState.currentPositionMs
+        viewModelScope.launch {
+            val resolvedSource = if (source.isTorrentP2P) {
+                repository.resolveTorrentSourceToHttp(source).getOrElse { err ->
+                    _importFeedback.update {
+                        it.copy(errorMessage = err.message ?: "No se pudo convertir la fuente P2P.")
+                    }
+                    return@launch
+                }
+            } else source
+
+            if (resolvedSource.streamUrl.isBlank()) return@launch
+            activeVodRecord = activeVodRecord?.copy(
+                streamUrl = resolvedSource.streamUrl,
+                sourceBadge = resolvedSource.sourceBadge
+            )
+            val playable = PlayableStream(
+                channel = channel,
+                streamUrl = resolvedSource.streamUrl,
+                headers = resolvedSource.headers,
+                externalSubtitles = resolvedSource.externalSubtitles,
+                isVod = true,
+                overview = currentState.mediaOverview,
+                seasonEpisodeLabel = currentState.seasonEpisodeLabel,
+                sourceLabel = resolvedSource.sourceBadge
+            )
+            playerController.playStream(
+                stream = playable,
+                epgPrograms = emptyList(),
+                vodSources = currentState.vodSources,
+                episodes = currentState.episodes,
+                activeEpisodeId = currentState.activeEpisodeId,
+                resumePositionMs = resumeMs
+            )
+        }
     }
 
     fun playVodEpisodeInPlayer(episode: AddonEpisode) {
@@ -1009,9 +1315,10 @@ class MainViewModel(
                 targetId = episode.id,
                 keepM3uSource = m3uSource
             )
-            val bestSource = _vodDetail.value.sources.firstOrNull()
+            val bestSource = _vodDetail.value.sources.firstOrNull { !it.isTorrentP2P }
+                ?: _vodDetail.value.sources.firstOrNull()
             if (bestSource != null) {
-                playVodSource(bestSource) {}
+                playVodSource(bestSource, resumePositionMs = 0L) {}
             } else {
                 _importFeedback.update {
                     it.copy(errorMessage = "No se encontraron enlaces reproducibles para ${episode.title}.")
@@ -1034,9 +1341,10 @@ class MainViewModel(
                             enabled = info.isEnabled
                         )
                     }
+                    phoneAccountRepo.syncActiveVaultIfSignedIn()
                     _importFeedback.value = ImportFeedbackState(
-                        successMessage = if (cloudSync != null) {
-                            "Addon ${addon.platform.displayName} \"${addon.name}\" agregado y guardado en la nube."
+                        successMessage = if (cloudSync != null || phoneAccountRepo.currentPhoneE164() != null) {
+                            "Addon ${addon.platform.displayName} \"${addon.name}\" agregado y guardado en tu cuenta."
                         } else {
                             "Addon ${addon.platform.displayName} \"${addon.name}\" agregado."
                         }
@@ -1061,6 +1369,7 @@ class MainViewModel(
             if (syncInfo != null) {
                 cloudSync?.updateAddonEnabled(syncInfo.manifestUrl, enabled)
             }
+            phoneAccountRepo.syncActiveVaultIfSignedIn()
             refreshAddonCatalogs(resetSkip = true)
             if (_vodDetail.value.title.isNotBlank()) {
                 refreshVodAddonStreams()
@@ -1075,6 +1384,7 @@ class MainViewModel(
             if (syncInfo != null) {
                 cloudSync?.deleteAddon(syncInfo.manifestUrl)
             }
+            phoneAccountRepo.syncActiveVaultIfSignedIn()
             _importFeedback.value = ImportFeedbackState(successMessage = "Addon eliminado.")
             refreshAddonCatalogs(resetSkip = true)
             if (_vodDetail.value.title.isNotBlank()) {
@@ -1153,9 +1463,10 @@ class MainViewModel(
                             active = info.isActive
                         )
                     }
+                    phoneAccountRepo.syncActiveVaultIfSignedIn()
                     _importFeedback.value = ImportFeedbackState(
-                        successMessage = if (cloudSync != null) {
-                            "Lista \"${playlist.name}\" importada (${playlist.channelCount} canales) y guardada en la nube."
+                        successMessage = if (cloudSync != null || phoneAccountRepo.currentPhoneE164() != null) {
+                            "Lista \"${playlist.name}\" importada (${playlist.channelCount} canales) y guardada en tu cuenta."
                         } else {
                             "Lista \"${playlist.name}\" importada (${playlist.channelCount} canales)."
                         }
@@ -1215,6 +1526,7 @@ class MainViewModel(
                         active = updatedSync.isActive
                     )
                 }
+                phoneAccountRepo.syncActiveVaultIfSignedIn()
                 _importFeedback.value = ImportFeedbackState(successMessage = "Lista \"${playlist.name}\" actualizada.")
             }.onFailure { err ->
                 _importFeedback.value = ImportFeedbackState(errorMessage = err.message ?: "No se pudo actualizar la lista.")
@@ -1247,6 +1559,7 @@ class MainViewModel(
             if (info != null) {
                 cloudSync?.updatePlaylistActive(info.sourceUrl, active)
             }
+            phoneAccountRepo.syncActiveVaultIfSignedIn()
         }
     }
 
@@ -1260,6 +1573,7 @@ class MainViewModel(
             if (info != null) {
                 cloudSync?.deletePlaylist(info.sourceUrl)
             }
+            phoneAccountRepo.syncActiveVaultIfSignedIn()
             _importFeedback.value = ImportFeedbackState(successMessage = "Lista eliminada.")
         }
     }
@@ -1268,8 +1582,199 @@ class MainViewModel(
         viewModelScope.launch { repository.clearWatchHistory() }
     }
 
+    fun deleteVodWatchHistoryItem(mediaKey: String) {
+        viewModelScope.launch {
+            repository.deleteVodWatchProgress(mediaKey)
+            phoneAccountRepo.syncActiveVaultIfSignedIn()
+        }
+    }
+
+    fun clearVodWatchHistory() {
+        viewModelScope.launch {
+            repository.clearVodWatchHistory()
+            phoneAccountRepo.syncActiveVaultIfSignedIn()
+        }
+    }
+
+    fun saveTorrentBridgeConfig(
+        torrServerUrl: String,
+        debridProvider: DebridProvider,
+        debridToken: String?
+    ) {
+        val updated = repository.saveTorrentBridgeConfig(torrServerUrl, debridProvider, debridToken)
+        _torrentBridgeConfig.value = updated
+        _importFeedback.update {
+            it.copy(successMessage = "Configuración P2P / Debrid guardada.")
+        }
+        if (_vodDetail.value.title.isNotBlank()) {
+            refreshVodAddonStreams()
+        }
+    }
+
+    suspend fun registerPhoneAccount(
+        countryCode: String,
+        rawPhone: String,
+        pin: String,
+        displayName: String
+    ): Result<PhoneAccountProfile> {
+        val res = phoneAccountRepo.registerPhoneAccount(countryCode, rawPhone, pin, displayName)
+        res.onSuccess { profile ->
+            _importFeedback.update {
+                it.copy(successMessage = "Cuenta registrada con ${profile.phoneE164}. Tus listas y addons están protegidos.")
+            }
+        }
+        return res
+    }
+
+    suspend fun signInPhoneAccount(
+        countryCode: String,
+        rawPhone: String,
+        pin: String
+    ): Result<Pair<PhoneAccountProfile, Int>> {
+        val res = phoneAccountRepo.signInPhoneAccount(countryCode, rawPhone, pin)
+        res.onSuccess { (profile, restoredCount) ->
+            if (restoredCount > 0) {
+                refreshAddonCatalogs(resetSkip = true)
+            }
+            _importFeedback.update {
+                it.copy(
+                    successMessage = if (restoredCount > 0) {
+                        "Sesión iniciada (${profile.phoneE164}). Se restauraron $restoredCount elementos."
+                    } else {
+                        "Sesión iniciada con ${profile.phoneE164}."
+                    }
+                )
+            }
+        }
+        return res
+    }
+
+    fun signOutPhoneAccount() {
+        phoneAccountRepo.signOutPhoneAccount()
+        _importFeedback.update { it.copy(successMessage = "Sesión de celular cerrada.") }
+    }
+
+    suspend fun exportPhoneBackupEnvelope(pin: String): Result<String> {
+        return phoneAccountRepo.exportEncryptedBackup(pin)
+    }
+
+    suspend fun importPhoneBackupEnvelope(
+        envelopeJson: String,
+        countryCode: String,
+        rawPhone: String,
+        pin: String
+    ): Result<Pair<PhoneAccountProfile, Int>> {
+        val res = phoneAccountRepo.importEncryptedBackup(envelopeJson, countryCode, rawPhone, pin)
+        res.onSuccess { (profile, restoredCount) ->
+            if (restoredCount > 0) {
+                refreshAddonCatalogs(resetSkip = true)
+            }
+            _importFeedback.update {
+                it.copy(
+                    successMessage = "Respaldo de ${profile.phoneE164} restaurado ($restoredCount elementos)."
+                )
+            }
+        }
+        return res
+    }
+
     fun clearFeedback() {
         _importFeedback.value = ImportFeedbackState()
+    }
+
+    private fun buildVodMediaKey(
+        mediaType: String,
+        addonMediaId: String?,
+        title: String,
+        m3uChannelId: Long
+    ): String {
+        val cleanAddon = addonMediaId?.trim().orEmpty()
+        return when {
+            cleanAddon.isNotBlank() -> "$mediaType:$cleanAddon"
+            m3uChannelId > 0L -> "m3u:$m3uChannelId"
+            else -> "$mediaType:${title.trim().lowercase()}"
+        }
+    }
+
+    private fun saveInitialVodHistoryRecord(record: ActiveVodRecord, positionMs: Long) {
+        viewModelScope.launch {
+            val existing = repository.getVodWatchProgress(record.mediaKey)
+            val progress = VodWatchProgress(
+                mediaKey = record.mediaKey,
+                title = record.title,
+                mediaType = record.mediaType,
+                posterUrl = record.posterUrl,
+                backgroundUrl = record.backgroundUrl,
+                releaseInfo = record.releaseInfo,
+                description = record.description,
+                addonDbId = record.addonDbId,
+                addonMediaId = record.addonMediaId,
+                addonName = record.addonName,
+                m3uChannelId = record.m3uChannelId,
+                episodeId = record.episode?.id.orEmpty(),
+                episodeSeason = record.episode?.season ?: 0,
+                episodeNumber = record.episode?.episode ?: 0,
+                episodeTitle = record.episode?.title.orEmpty(),
+                lastStreamUrl = record.streamUrl,
+                lastSourceBadge = record.sourceBadge,
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = existing?.durationMs ?: 0L,
+                updatedAtMillis = System.currentTimeMillis()
+            )
+            repository.saveVodWatchProgress(progress)
+            if (_vodDetail.value.title == record.title) {
+                _vodDetail.update { it.copy(savedProgress = progress) }
+            }
+        }
+    }
+
+    private fun persistVodProgressFromSnapshot(snap: PlayerUiState) {
+        val ch = snap.activeChannel ?: return
+        if (!snap.isVodContent) return
+
+        val record = activeVodRecord
+        val mediaKey = record?.mediaKey ?: buildVodMediaKey(
+            mediaType = if (ch.category == StreamCategory.SERIES) "series" else "movie",
+            addonMediaId = ch.tvgId,
+            title = ch.name,
+            m3uChannelId = if (ch.id > 0L) ch.id else 0L
+        )
+        val matchedEp = snap.episodes.firstOrNull { it.id == snap.activeEpisodeId } ?: record?.episode
+
+        val progress = VodWatchProgress(
+            mediaKey = mediaKey,
+            title = record?.title ?: ch.name,
+            mediaType = record?.mediaType ?: if (ch.category == StreamCategory.SERIES) "series" else "movie",
+            posterUrl = record?.posterUrl?.ifBlank { ch.logoUrl } ?: ch.logoUrl,
+            backgroundUrl = record?.backgroundUrl.orEmpty(),
+            releaseInfo = record?.releaseInfo.orEmpty(),
+            description = snap.mediaOverview.ifBlank { record?.description.orEmpty() },
+            addonDbId = record?.addonDbId ?: -1L,
+            addonMediaId = record?.addonMediaId ?: ch.tvgId,
+            addonName = record?.addonName.orEmpty(),
+            m3uChannelId = record?.m3uChannelId ?: if (ch.id > 0L) ch.id else 0L,
+            episodeId = matchedEp?.id ?: snap.activeEpisodeId.orEmpty(),
+            episodeSeason = matchedEp?.season ?: 0,
+            episodeNumber = matchedEp?.episode ?: 0,
+            episodeTitle = matchedEp?.title.orEmpty(),
+            lastStreamUrl = snap.activeStreamUrl.ifBlank { record?.streamUrl.orEmpty() },
+            lastSourceBadge = snap.sourceLabel.ifBlank { record?.sourceBadge.orEmpty() },
+            positionMs = snap.currentPositionMs.coerceAtLeast(0L),
+            durationMs = snap.durationMs.coerceAtLeast(0L),
+            updatedAtMillis = System.currentTimeMillis()
+        )
+
+        viewModelScope.launch {
+            repository.saveVodWatchProgress(progress)
+            if (_vodDetail.value.title == progress.title) {
+                _vodDetail.update { it.copy(savedProgress = progress) }
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastVaultSyncAtMs > 20_000L) {
+                lastVaultSyncAtMs = now
+                phoneAccountRepo.syncActiveVaultIfSignedIn()
+            }
+        }
     }
 
     override fun onCleared() {
@@ -1279,6 +1784,23 @@ class MainViewModel(
         playerController.release()
         super.onCleared()
     }
+
+    private data class ActiveVodRecord(
+        val mediaKey: String,
+        val title: String,
+        val mediaType: String,
+        val posterUrl: String,
+        val backgroundUrl: String,
+        val releaseInfo: String,
+        val description: String,
+        val addonDbId: Long,
+        val addonMediaId: String,
+        val addonName: String,
+        val m3uChannelId: Long,
+        val episode: AddonEpisode?,
+        val streamUrl: String,
+        val sourceBadge: String
+    )
 
     private data class MetaSummary(
         val playlists: List<Playlist>,
@@ -1295,12 +1817,19 @@ class MainViewModel(
         val liveMatches: List<Channel>
     )
 
+    private data class AccountAndHistorySnapshot(
+        val liveHistory: List<WatchHistoryItem>,
+        val vodHistory: List<VodWatchProgress>,
+        val phoneProfile: PhoneAccountProfile?,
+        val bridgeConfig: TorrentBridgeConfig
+    )
+
     private data class PagedLists(
         val live: List<Channel>,
         val moviesSeries: List<Channel>,
         val search: List<Channel>,
         val switcher: List<Channel>,
-        val history: List<WatchHistoryItem>
+        val accountAndHistory: AccountAndHistorySnapshot
     )
 
     private data class AddonSnapshot(

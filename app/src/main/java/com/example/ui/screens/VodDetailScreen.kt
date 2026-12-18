@@ -27,12 +27,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,6 +49,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,9 +73,14 @@ import com.example.R
 import com.example.model.AddonEpisode
 import com.example.model.AddonPlatform
 import com.example.model.Channel
+import com.example.model.DebridProvider
 import com.example.model.InstalledAddon
+import com.example.model.TorrentBridgeConfig
 import com.example.model.VodSourceOption
+import com.example.model.VodWatchProgress
 import com.example.ui.VodDetailUiState
+import com.example.ui.components.TorrentBridgeDialog
+import com.example.ui.components.formatVodTimeMs
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElevatedNavy
@@ -84,16 +94,25 @@ import com.example.ui.theme.ObsidianBlack
 fun VodDetailScreen(
     vodState: VodDetailUiState,
     addons: List<InstalledAddon>,
+    torrentBridgeConfig: TorrentBridgeConfig = TorrentBridgeConfig(),
     onBack: () -> Unit,
     onToggleFavorite: (Channel) -> Unit,
     onSelectSeason: (Int) -> Unit,
     onSelectEpisode: (AddonEpisode) -> Unit,
     onPlaySource: (VodSourceOption) -> Unit,
+    onResumeProgress: (VodWatchProgress) -> Unit = {},
+    onOpenMagnet: (String) -> Unit = {},
+    onSaveTorrentBridge: (torrServerUrl: String, provider: DebridProvider, token: String?) -> Unit = { _, _, _ -> },
     onRefreshStreams: () -> Unit,
     onInstallAddon: (String, AddonPlatform) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAddAddonDialog by remember { mutableStateOf(false) }
+    var showBridgeDialog by remember { mutableStateOf(false) }
+    var pendingMagnetSource by remember { mutableStateOf<VodSourceOption?>(null) }
+
+    val hasActiveBridge = torrentBridgeConfig.torrServerUrl.startsWith("http", true) ||
+        (torrentBridgeConfig.debridProvider != DebridProvider.NONE && torrentBridgeConfig.hasDebridToken)
 
     val seasons = remember(vodState.episodes) {
         vodState.episodes.map { it.season }.distinct().sorted()
@@ -260,63 +279,117 @@ fun VodDetailScreen(
             }
         }
 
-        // Primary CTA Row
+        // Primary CTA Row (+ Continue Watching when saved progress exists)
         item {
-            Row(
+            val saved = vodState.savedProgress
+            val hasResume = saved != null && saved.positionMs > 5_000L
+            val primarySource = vodState.sources.firstOrNull { !it.isTorrentP2P }
+                ?: vodState.sources.firstOrNull()
+
+            fun handleSourceAction(src: VodSourceOption) {
+                if (src.isTorrentP2P && !hasActiveBridge) {
+                    pendingMagnetSource = src
+                } else {
+                    onPlaySource(src)
+                }
+            }
+
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                val primarySource = vodState.sources.firstOrNull()
-                Button(
-                    onClick = { primarySource?.let(onPlaySource) },
-                    enabled = primarySource != null,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp)
-                        .testTag("vod_primary_play_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ElectricBlue,
-                        contentColor = ObsidianBlack,
-                        disabledContainerColor = ElevatedNavy,
-                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = when {
-                            vodState.selectedEpisode != null && primarySource != null ->
-                                "Ver T${vodState.selectedEpisode.season}:E${vodState.selectedEpisode.episode}"
-                            primarySource != null -> "Reproducir ahora"
-                            vodState.isLoadingStreams -> "Buscando fuentes..."
-                            else -> "Sin fuente lista"
-                        },
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                if (hasResume && saved != null) {
+                    val resumeLabel = buildString {
+                        append("Seguir viendo • ")
+                        if (saved.mediaType == "series" && saved.episodeSeason > 0) {
+                            append("T${saved.episodeSeason}:E${saved.episodeNumber} • ")
+                        }
+                        append(formatVodTimeMs(saved.positionMs))
+                    }
+                    Button(
+                        onClick = { onResumeProgress(saved) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("vod_continue_watching_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CrimsonRed,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = resumeLabel,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
-                OutlinedButton(
-                    onClick = { showAddAddonDialog = true },
-                    modifier = Modifier
-                        .height(50.dp)
-                        .testTag("vod_detail_add_addon_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.6f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Extension,
-                        contentDescription = null,
-                        tint = ElectricBlue,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Addons (${addons.count { it.isEnabled }})", color = ElectricBlue)
+                    Button(
+                        onClick = { primarySource?.let(::handleSourceAction) },
+                        enabled = primarySource != null,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                            .testTag("vod_primary_play_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ElectricBlue,
+                            contentColor = ObsidianBlack,
+                            disabledContainerColor = ElevatedNavy,
+                            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (hasResume) Icons.Filled.RestartAlt else Icons.Filled.PlayArrow,
+                            contentDescription = null
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = when {
+                                primarySource != null && primarySource.isTorrentP2P && !hasActiveBridge ->
+                                    "Opciones P2P / Magnet"
+                                vodState.selectedEpisode != null && primarySource != null ->
+                                    if (hasResume) "Desde inicio (T${vodState.selectedEpisode.season}:E${vodState.selectedEpisode.episode})"
+                                    else "Ver T${vodState.selectedEpisode.season}:E${vodState.selectedEpisode.episode}"
+                                primarySource != null -> if (hasResume) "Desde inicio" else "Reproducir ahora"
+                                vodState.isLoadingStreams -> "Buscando fuentes..."
+                                else -> "Sin fuente lista"
+                            },
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { showAddAddonDialog = true },
+                        modifier = Modifier
+                            .height(50.dp)
+                            .testTag("vod_detail_add_addon_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.6f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Extension,
+                            contentDescription = null,
+                            tint = ElectricBlue,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Addons (${addons.count { it.isEnabled }})", color = ElectricBlue)
+                    }
                 }
             }
         }
@@ -535,24 +608,40 @@ fun VodDetailScreen(
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
                             text = vodState.errorMessage,
                             style = MaterialTheme.typography.bodySmall,
                             color = Color.White
                         )
-                        if (addons.none { it.isEnabled }) {
-                            Button(
-                                onClick = { showAddAddonDialog = true },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = ElectricBlue,
-                                    contentColor = ObsidianBlack
-                                )
+                        if (vodState.torrentOnlyCount > 0 || addons.none { it.isEnabled }) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Filled.Extension, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Agregar Addon Stremio / Nuvio", fontWeight = FontWeight.Bold)
+                                if (vodState.torrentOnlyCount > 0) {
+                                    Button(
+                                        onClick = { showBridgeDialog = true },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ElectricBlue,
+                                            contentColor = ObsidianBlack
+                                        ),
+                                        modifier = Modifier.testTag("configure_p2p_bridge_button")
+                                    ) {
+                                        Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Configurar TorrServer / Debrid", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { showAddAddonDialog = true },
+                                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.65f))
+                                ) {
+                                    Icon(Icons.Filled.Extension, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Agregar Addon HTTP (Nuvio)", color = ElectricBlue)
+                                }
                             }
                         }
                     }
@@ -566,13 +655,23 @@ fun VodDetailScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .clickable { onPlaySource(source) }
+                    .clickable {
+                        if (source.isTorrentP2P && !hasActiveBridge) {
+                            pendingMagnetSource = source
+                        } else {
+                            onPlaySource(source)
+                        }
+                    }
                     .testTag("vod_source_${source.id}"),
                 color = ElevatedNavy,
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(
                     1.dp,
-                    if (source.isFromM3u) NavyOutline else ElectricBlue.copy(alpha = 0.45f)
+                    when {
+                        source.isFromM3u -> NavyOutline
+                        source.isTorrentP2P && !hasActiveBridge -> CrimsonRed.copy(alpha = 0.55f)
+                        else -> ElectricBlue.copy(alpha = 0.45f)
+                    }
                 )
             ) {
                 Row(
@@ -589,17 +688,35 @@ fun VodDetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Surface(
-                                color = if (source.isFromM3u) CrimsonRed.copy(alpha = 0.2f) else ElectricBlue.copy(alpha = 0.18f),
+                                color = if (source.isFromM3u || (source.isTorrentP2P && !hasActiveBridge)) {
+                                    CrimsonRed.copy(alpha = 0.2f)
+                                } else {
+                                    ElectricBlue.copy(alpha = 0.18f)
+                                },
                                 shape = RoundedCornerShape(6.dp)
                             ) {
                                 Text(
                                     text = source.sourceBadge,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (source.isFromM3u) CrimsonRed else ElectricBlue,
+                                    color = if (source.isFromM3u || (source.isTorrentP2P && !hasActiveBridge)) CrimsonRed else ElectricBlue,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                            if (source.isTorrentP2P) {
+                                Surface(
+                                    color = MidnightNavy,
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(1.dp, if (hasActiveBridge) ElectricBlue.copy(alpha = 0.45f) else CrimsonRed.copy(alpha = 0.45f))
+                                ) {
+                                    Text(
+                                        text = if (hasActiveBridge) "P2P • Puente listo" else "P2P Torrent",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasActiveBridge) ElectricBlue else Color.White,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                             if (source.externalSubtitles.isNotEmpty()) {
                                 Icon(
@@ -630,14 +747,15 @@ fun VodDetailScreen(
 
                     Surface(
                         shape = CircleShape,
-                        color = ElectricBlue,
+                        color = if (source.isTorrentP2P && !hasActiveBridge) MidnightNavy else ElectricBlue,
+                        border = if (source.isTorrentP2P && !hasActiveBridge) BorderStroke(1.dp, CrimsonRed) else null,
                         modifier = Modifier.size(38.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Filled.PlayArrow,
+                                imageVector = if (source.isTorrentP2P && !hasActiveBridge) Icons.Filled.Link else Icons.Filled.PlayArrow,
                                 contentDescription = "Reproducir fuente",
-                                tint = ObsidianBlack,
+                                tint = if (source.isTorrentP2P && !hasActiveBridge) CrimsonRed else ObsidianBlack,
                                 modifier = Modifier.size(22.dp)
                             )
                         }
@@ -653,6 +771,69 @@ fun VodDetailScreen(
             onInstall = { url, platform ->
                 showAddAddonDialog = false
                 onInstallAddon(url, platform)
+            }
+        )
+    }
+
+    if (showBridgeDialog) {
+        TorrentBridgeDialog(
+            currentConfig = torrentBridgeConfig,
+            onDismiss = { showBridgeDialog = false },
+            onSave = { torrUrl, provider, token ->
+                showBridgeDialog = false
+                onSaveTorrentBridge(torrUrl, provider, token)
+            }
+        )
+    }
+
+    pendingMagnetSource?.let { magnetSrc ->
+        AlertDialog(
+            onDismissRequest = { pendingMagnetSource = null },
+            containerColor = MidnightNavy,
+            title = { Text("Fuente P2P (Torrent)", color = Color.White) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Este enlace viene de un addon torrent (${magnetSrc.sourceBadge}). Para reproducirlo dentro de VortexTV sin lag, conecta TorrServer o Debrid, o ábrelo en un reproductor torrent externo.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            pendingMagnetSource = null
+                            showBridgeDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ElectricBlue,
+                            contentColor = ObsidianBlack
+                        )
+                    ) {
+                        Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Configurar TorrServer / Debrid", fontWeight = FontWeight.Bold)
+                    }
+                    if (magnetSrc.magnetUri.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                val uri = magnetSrc.magnetUri
+                                pendingMagnetSource = null
+                                onOpenMagnet(uri)
+                            },
+                            border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.6f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Filled.Link, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Abrir enlace magnet en app externa", color = ElectricBlue)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingMagnetSource = null }) {
+                    Text("Cerrar")
+                }
             }
         )
     }

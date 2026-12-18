@@ -187,4 +187,19 @@ class M3uAndSecurityTest {
         assertTrue(polished.contains("departamento", ignoreCase = true))
         assertTrue(polished.contains("auto", ignoreCase = true))
     }
+
+    @Test
+    fun `builds torrserver stream url cleanly`() {
+        val client = com.example.parser.StremioAddonClient(okhttp3.OkHttpClient())
+        val torrServerUrl = client.buildTorrServerStreamUrl(
+            torrServerBaseUrl = "http://192.168.1.50:8090/",
+            infoHash = "ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+            fileIdx = 2,
+            title = "Mi Pelicula"
+        )
+        assertEquals(
+            "http://192.168.1.50:8090/stream/Mi%20Pelicula?link=abcdef1234567890abcdef1234567890abcdef12&index=2&play",
+            torrServerUrl
+        )
+    }
 }

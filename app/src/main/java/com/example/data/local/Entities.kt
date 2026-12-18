@@ -122,3 +122,45 @@ data class AddonEntity(
     val isEnabled: Boolean = true,
     val installedAtMillis: Long = System.currentTimeMillis()
 )
+
+@Entity(
+    tableName = "vod_watch_progress",
+    indices = [Index(value = ["updatedAtMillis"])]
+)
+data class VodWatchProgressEntity(
+    @PrimaryKey val mediaKey: String,
+    val title: String,
+    val mediaType: String, // "movie" or "series"
+    val posterUrl: String = "",
+    val backgroundUrl: String = "",
+    val releaseInfo: String = "",
+    val description: String = "",
+    val addonDbId: Long = -1L,
+    val addonMediaId: String = "",
+    val addonName: String = "",
+    val m3uChannelId: Long = 0L,
+    val episodeId: String = "",
+    val episodeSeason: Int = 0,
+    val episodeNumber: Int = 0,
+    val episodeTitle: String = "",
+    val lastStreamUrl: String = "",
+    val lastSourceBadge: String = "",
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "phone_accounts",
+    indices = [Index(value = ["updatedAtMillis"])]
+)
+data class PhoneAccountEntity(
+    @PrimaryKey val phoneE164: String,
+    val displayName: String,
+    val pinSalt: String,
+    val pinHash: String,
+    val encryptedVaultJson: String,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+

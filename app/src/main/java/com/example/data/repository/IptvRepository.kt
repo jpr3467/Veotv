@@ -11,6 +11,7 @@ import com.example.data.local.EpgProgramEntity
 import com.example.data.local.PlaylistDao
 import com.example.data.local.PlaylistEntity
 import com.example.data.local.VortexDatabase
+import com.example.data.local.VodWatchProgressEntity
 import com.example.data.local.WatchHistoryDao
 import com.example.data.local.WatchHistoryEntity
 import com.example.model.AddonCatalogSpec
@@ -22,11 +23,15 @@ import com.example.model.AddonStreamOption
 import com.example.model.AddonStreamsFetchResult
 import com.example.model.AddonSubtitleTrack
 import com.example.model.Channel
+import com.example.model.DebridProvider
 import com.example.model.EpgProgram
 import com.example.model.InstalledAddon
 import com.example.model.Playlist
 import com.example.model.PlaylistSourceType
 import com.example.model.StreamCategory
+import com.example.model.TorrentBridgeConfig
+import com.example.model.VodSourceOption
+import com.example.model.VodWatchProgress
 import com.example.model.WatchHistoryItem
 import com.example.parser.M3uParser
 import com.example.parser.M3uTitleCleaner
@@ -106,6 +111,8 @@ class IptvRepository(
     private val epgDao: EpgDao = database.epgDao()
     private val historyDao: WatchHistoryDao = database.watchHistoryDao()
     private val addonDao: AddonDao = database.addonDao()
+    private val vodProgressDao = database.vodWatchProgressDao()
+    private val bridgePrefs = context.getSharedPreferences("vortex_torrent_bridge_prefs", Context.MODE_PRIVATE)
     private val addonClient = StremioAddonClient(okHttpClient)
     private val spanishTranslator = SpanishSynopsisTranslator(okHttpClient)
 
@@ -183,6 +190,109 @@ class IptvRepository(
 
     fun observeAddons(): Flow<List<InstalledAddon>> =
         addonDao.observeAddons().map { list -> list.map { it.toDomain() } }
+
+    fun observeVodWatchHistory(): Flow<List<VodWatchProgress>> =
+        vodProgressDao.observeAllProgress().map { list -> list.map { it.toDomain() } }
+
+    suspend fun getAllVodWatchProgressOnce(): List<VodWatchProgress> = withContext(Dispatchers.IO) {
+        vodProgressDao.getAllProgressOnce().map { it.toDomain() }
+    }
+
+    suspend fun getVodWatchProgress(mediaKey: String): VodWatchProgress? = withContext(Dispatchers.IO) {
+        vodProgressDao.getByMediaKey(mediaKey)?.toDomain()
+    }
+
+    suspend fun saveVodWatchProgress(progress: VodWatchProgress) = withContext(Dispatchers.IO) {
+        vodProgressDao.upsertProgress(progress.toEntity())
+    }
+
+    suspend fun saveVodWatchProgressIfNewer(progress: VodWatchProgress) = withContext(Dispatchers.IO) {
+        val existing = vodProgressDao.getByMediaKey(progress.mediaKey)
+        if (existing == null || progress.updatedAtMillis > existing.updatedAtMillis) {
+            vodProgressDao.upsertProgress(progress.toEntity())
+        }
+    }
+
+    suspend fun deleteVodWatchProgress(mediaKey: String) = withContext(Dispatchers.IO) {
+        vodProgressDao.deleteByMediaKey(mediaKey)
+    }
+
+    suspend fun clearVodWatchHistory() = withContext(Dispatchers.IO) {
+        vodProgressDao.clearAll()
+    }
+
+    fun getTorrentBridgeConfig(): TorrentBridgeConfig {
+        val torrUrl = bridgePrefs.getString("torrserver_url", "").orEmpty().trim()
+        val providerName = bridgePrefs.getString("debrid_provider", DebridProvider.NONE.name).orEmpty()
+        val provider = DebridProvider.entries.firstOrNull { it.name == providerName } ?: DebridProvider.NONE
+        val encToken = bridgePrefs.getString("debrid_token_enc", "").orEmpty()
+        return TorrentBridgeConfig(
+            torrServerUrl = torrUrl,
+            debridProvider = provider,
+            hasDebridToken = encToken.isNotBlank()
+        )
+    }
+
+    fun saveTorrentBridgeConfig(
+        torrServerUrl: String,
+        debridProvider: DebridProvider,
+        debridToken: String?
+    ): TorrentBridgeConfig {
+        val cleanTorr = torrServerUrl.trim().trimEnd('/')
+        val editor = bridgePrefs.edit()
+            .putString("torrserver_url", cleanTorr)
+            .putString("debrid_provider", debridProvider.name)
+        if (debridToken != null) {
+            val cleanToken = debridToken.trim()
+            if (cleanToken.isBlank()) {
+                editor.remove("debrid_token_enc")
+            } else {
+                editor.putString("debrid_token_enc", cipher.encrypt(cleanToken))
+            }
+        }
+        editor.apply()
+        return getTorrentBridgeConfig()
+    }
+
+    suspend fun resolveTorrentSourceToHttp(source: VodSourceOption): Result<VodSourceOption> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val cfg = getTorrentBridgeConfig()
+                if (cfg.torrServerUrl.startsWith("http://", true) || cfg.torrServerUrl.startsWith("https://", true)) {
+                    val directUrl = addonClient.buildTorrServerStreamUrl(
+                        torrServerBaseUrl = cfg.torrServerUrl,
+                        infoHash = source.infoHash,
+                        fileIdx = source.fileIdx,
+                        title = source.title
+                    )
+                    return@runCatching source.copy(
+                        streamUrl = directUrl,
+                        isTorrentP2P = false,
+                        sourceBadge = "${source.sourceBadge} • TorrServer"
+                    )
+                }
+
+                if (cfg.debridProvider != DebridProvider.NONE && cfg.hasDebridToken) {
+                    val token = cipher.decrypt(bridgePrefs.getString("debrid_token_enc", "").orEmpty())
+                    val magnet = source.magnetUri.ifBlank { "magnet:?xt=urn:btih:${source.infoHash}" }
+                    val resolvedUrl = addonClient.resolveTorrentWithDebrid(
+                        provider = cfg.debridProvider,
+                        apiToken = token,
+                        magnetUri = magnet,
+                        fileIdx = source.fileIdx
+                    )
+                    return@runCatching source.copy(
+                        streamUrl = resolvedUrl,
+                        isTorrentP2P = false,
+                        sourceBadge = "${source.sourceBadge} • ${cfg.debridProvider.displayName}"
+                    )
+                }
+
+                throw IllegalStateException(
+                    "Enlace P2P sin puente HTTP. Configura TorrServer o Debrid, o ábrelo en una app torrent externa."
+                )
+            }
+        }
 
     suspend fun installAddon(manifestUrlInput: String, platform: AddonPlatform): Result<InstalledAddon> =
         withContext(Dispatchers.IO) {
@@ -653,14 +763,38 @@ class IptvRepository(
                         }
 
                     val fetchedResults = streamJobs.awaitAll()
-                    val streams = fetchedResults.flatMap { it.streams }
+                    val rawStreams = fetchedResults.flatMap { it.streams }
                     val torrentCount = fetchedResults.sumOf { it.torrentOnlyCount }
                     val extraSubs = subtitleJobs.awaitAll().flatten().distinctBy { it.url }
 
+                    val bridgeConfig = getTorrentBridgeConfig()
+                    val hasTorrServer = bridgeConfig.torrServerUrl.startsWith("http://", true) ||
+                        bridgeConfig.torrServerUrl.startsWith("https://", true)
+
+                    val bridgedStreams = rawStreams.map { opt ->
+                        if (opt.isTorrentP2P && hasTorrServer && opt.infoHash.isNotBlank()) {
+                            val httpUrl = addonClient.buildTorrServerStreamUrl(
+                                torrServerBaseUrl = bridgeConfig.torrServerUrl,
+                                infoHash = opt.infoHash,
+                                fileIdx = opt.fileIdx,
+                                title = opt.title
+                            )
+                            opt.copy(
+                                streamUrl = httpUrl,
+                                isTorrentP2P = false,
+                                languageHint = listOfNotNull(
+                                    opt.languageHint.takeIf { it.isNotBlank() },
+                                    "TorrServer"
+                                ).joinToString(" • ")
+                            )
+                        } else opt
+                    }
+
+                    val sortedStreams = bridgedStreams.sortedBy { it.isTorrentP2P }
                     val enrichedStreams = if (extraSubs.isEmpty()) {
-                        streams
+                        sortedStreams
                     } else {
-                        streams.map { opt ->
+                        sortedStreams.map { opt ->
                             val combined = (opt.externalSubtitles + extraSubs).distinctBy { it.url }
                             opt.copy(externalSubtitles = combined)
                         }
@@ -1158,4 +1292,51 @@ class IptvRepository(
             isEnabled = isEnabled
         )
     }
+
+    private fun VodWatchProgressEntity.toDomain(): VodWatchProgress = VodWatchProgress(
+        mediaKey = mediaKey,
+        title = title,
+        mediaType = mediaType,
+        posterUrl = posterUrl,
+        backgroundUrl = backgroundUrl,
+        releaseInfo = releaseInfo,
+        description = description,
+        addonDbId = addonDbId,
+        addonMediaId = addonMediaId,
+        addonName = addonName,
+        m3uChannelId = m3uChannelId,
+        episodeId = episodeId,
+        episodeSeason = episodeSeason,
+        episodeNumber = episodeNumber,
+        episodeTitle = episodeTitle,
+        lastStreamUrl = lastStreamUrl,
+        lastSourceBadge = lastSourceBadge,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        updatedAtMillis = updatedAtMillis
+    )
+
+    private fun VodWatchProgress.toEntity(): VodWatchProgressEntity = VodWatchProgressEntity(
+        mediaKey = mediaKey,
+        title = title,
+        mediaType = mediaType,
+        posterUrl = posterUrl,
+        backgroundUrl = backgroundUrl,
+        releaseInfo = releaseInfo,
+        description = description,
+        addonDbId = addonDbId,
+        addonMediaId = addonMediaId,
+        addonName = addonName,
+        m3uChannelId = m3uChannelId,
+        episodeId = episodeId,
+        episodeSeason = episodeSeason,
+        episodeNumber = episodeNumber,
+        episodeTitle = episodeTitle,
+        lastStreamUrl = lastStreamUrl,
+        lastSourceBadge = lastSourceBadge,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        updatedAtMillis = updatedAtMillis
+    )
 }
+

@@ -114,6 +114,10 @@ class VortexPlayerController(
     private var progressJob: Job? = null
     private var retriedWithoutExternalSubs = false
     private var retriedForcedHls = false
+    private var pendingSeekMs = 0L
+    private var lastProgressCallbackMs = 0L
+
+    var onVodProgressUpdate: ((PlayerUiState) -> Unit)? = null
 
     private val trackSelector by lazy {
         DefaultTrackSelector(context).apply {
@@ -166,6 +170,18 @@ class VortexPlayerController(
             } else {
                 exoPlayer.isCurrentMediaItemLive || exoPlayer.duration == C.TIME_UNSET
             }
+            if (playbackState == Player.STATE_READY && pendingSeekMs > 1_500L) {
+                val targetSeek = if (duration > 5_000L) {
+                    pendingSeekMs.coerceAtMost((duration - 3_000L).coerceAtLeast(0L))
+                } else {
+                    pendingSeekMs
+                }
+                pendingSeekMs = 0L
+                if (targetSeek > 1_000L) {
+                    exoPlayer.seekTo(targetSeek)
+                    _uiState.update { it.copy(currentPositionMs = targetSeek, durationMs = duration, isLiveStream = isLive) }
+                }
+            }
             _uiState.update { state ->
                 state.copy(
                     isBuffering = buffering,
@@ -176,11 +192,23 @@ class VortexPlayerController(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _uiState.update { it.copy(isPlaying = isPlaying) }
+            val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = exoPlayer.duration.coerceAtLeast(0L)
+            _uiState.update {
+                it.copy(
+                    isPlaying = isPlaying,
+                    currentPositionMs = if (currentPos > 0L) currentPos else it.currentPositionMs,
+                    durationMs = if (dur > 0L) dur else it.durationMs
+                )
+            }
             if (isPlaying) {
                 startProgressTicker()
             } else {
                 progressJob?.cancel()
+                val snap = _uiState.value
+                if (snap.activeChannel != null && snap.isVodContent) {
+                    onVodProgressUpdate?.invoke(snap)
+                }
             }
         }
 
@@ -250,11 +278,21 @@ class VortexPlayerController(
         epgPrograms: List<EpgProgram> = emptyList(),
         vodSources: List<VodSourceOption> = emptyList(),
         episodes: List<AddonEpisode> = emptyList(),
-        activeEpisodeId: String? = null
+        activeEpisodeId: String? = null,
+        resumePositionMs: Long = 0L
     ) {
+        val prevSnapshot = _uiState.value
+        if (prevSnapshot.activeChannel != null && prevSnapshot.isVodContent) {
+            val pos = exoPlayer.currentPosition.coerceAtLeast(prevSnapshot.currentPositionMs)
+            val dur = exoPlayer.duration.coerceAtLeast(prevSnapshot.durationMs)
+            onVodProgressUpdate?.invoke(prevSnapshot.copy(currentPositionMs = pos, durationMs = dur))
+        }
+
         lastStream = stream
         retriedWithoutExternalSubs = false
         retriedForcedHls = false
+        pendingSeekMs = resumePositionMs.coerceAtLeast(0L)
+        lastProgressCallbackMs = System.currentTimeMillis()
 
         val vodMode = stream.isVod ||
             stream.channel.category == StreamCategory.PELICULAS ||
@@ -292,7 +330,7 @@ class VortexPlayerController(
                 },
                 episodes = episodes,
                 activeEpisodeId = activeEpisodeId,
-                currentPositionMs = 0L,
+                currentPositionMs = pendingSeekMs,
                 durationMs = 0L,
                 upcomingPrograms = if (vodMode) emptyList() else epgPrograms,
                 audioTracks = emptyList(),
@@ -643,6 +681,13 @@ class VortexPlayerController(
 
     fun stopPlayback() {
         progressJob?.cancel()
+        val snap = _uiState.value
+        if (snap.activeChannel != null && snap.isVodContent) {
+            val pos = exoPlayer.currentPosition.coerceAtLeast(snap.currentPositionMs)
+            val dur = exoPlayer.duration.coerceAtLeast(snap.durationMs)
+            onVodProgressUpdate?.invoke(snap.copy(currentPositionMs = pos, durationMs = dur))
+        }
+        pendingSeekMs = 0L
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         _uiState.update {
@@ -668,6 +713,7 @@ class VortexPlayerController(
         progressJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
                 val dur = exoPlayer.duration.coerceAtLeast(0L)
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val live = if (_uiState.value.isVodContent && dur > 0L) {
                     false
                 } else {
@@ -675,10 +721,16 @@ class VortexPlayerController(
                 }
                 _uiState.update {
                     it.copy(
-                        currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                        currentPositionMs = pos,
                         durationMs = dur,
                         isLiveStream = live
                     )
+                }
+                val snap = _uiState.value
+                val now = System.currentTimeMillis()
+                if (snap.activeChannel != null && snap.isVodContent && now - lastProgressCallbackMs >= 5_000L) {
+                    lastProgressCallbackMs = now
+                    onVodProgressUpdate?.invoke(snap)
                 }
                 delay(1000L)
             }

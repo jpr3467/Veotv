@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Newspaper
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.SportsSoccer
 import androidx.compose.material.icons.filled.Tv
@@ -60,10 +61,13 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.Channel
 import com.example.model.ChannelWithEpg
+import com.example.model.PhoneAccountProfile
 import com.example.model.StreamCategory
+import com.example.model.VodWatchProgress
 import com.example.ui.MainUiState
 import com.example.ui.components.ChannelGridCard
 import com.example.ui.components.ChannelLogoBox
+import com.example.ui.components.ContinueWatchingVodCard
 import com.example.ui.components.LivePillBadge
 import com.example.ui.components.tvFocusOutline
 import com.example.ui.theme.CrimsonRed
@@ -78,6 +82,7 @@ import com.example.ui.theme.ObsidianBlack
 fun HomeScreen(
     uiState: MainUiState,
     activeChannelId: Long?,
+    isGoogleSignedIn: Boolean = false,
     onPlayChannel: (Channel) -> Unit,
     onToggleFavorite: (Channel) -> Unit,
     onShowChannelInfo: (ChannelWithEpg) -> Unit,
@@ -86,6 +91,9 @@ fun HomeScreen(
     onOpenPlaylists: () -> Unit,
     onQuickImportFile: () -> Unit,
     onOpenHistory: () -> Unit,
+    onOpenPhoneAuth: () -> Unit = {},
+    onResumeVod: (VodWatchProgress) -> Unit = {},
+    onRemoveVodProgress: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val moviesSeriesCount = maxOf(
@@ -111,6 +119,16 @@ fun HomeScreen(
             )
         }
 
+        // Phone Account Registration / Sign-In Banner
+        if (!isGoogleSignedIn) {
+            item {
+                PhoneAccountBannerCard(
+                    phoneAccount = uiState.phoneAccount,
+                    onClick = onOpenPhoneAuth
+                )
+            }
+        }
+
         // Quick-access banner for Películas y Series + Addons Stremio / Nuvio
         item {
             MoviesSeriesQuickCard(
@@ -118,6 +136,34 @@ fun HomeScreen(
                 addonCount = uiState.addons.size,
                 onClick = onOpenMoviesAndSeries
             )
+        }
+
+        // Seguir viendo (Películas y Series)
+        if (uiState.vodWatchHistory.isNotEmpty()) {
+            item {
+                SectionHeader(
+                    title = "Seguir viendo",
+                    subtitle = "Continúa tu película o capítulo donde lo dejaste",
+                    actionLabel = "Historial",
+                    onAction = onOpenHistory
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(
+                        items = uiState.vodWatchHistory.take(12),
+                        key = { "home_cw_${it.mediaKey}" }
+                    ) { progress ->
+                        ContinueWatchingVodCard(
+                            progress = progress,
+                            onContinueClick = { onResumeVod(progress) },
+                            onRemoveClick = { onRemoveVodProgress(progress.mediaKey) }
+                        )
+                    }
+                }
+            }
         }
 
         if (uiState.totalChannelCount == 0 && uiState.addonCatalogItems.isEmpty()) {
@@ -247,6 +293,84 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PhoneAccountBannerCard(
+    phoneAccount: PhoneAccountProfile?,
+    onClick: () -> Unit
+) {
+    val cardShape = RoundedCornerShape(18.dp)
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .tvFocusOutline(cardShape)
+            .clip(cardShape)
+            .clickable(onClick = onClick)
+            .testTag("home_phone_account_button"),
+        shape = cardShape,
+        colors = CardDefaults.cardColors(containerColor = ElevatedNavy),
+        border = BorderStroke(
+            1.dp,
+            if (phoneAccount != null) ElectricBlue.copy(alpha = 0.55f) else CrimsonRed.copy(alpha = 0.55f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (phoneAccount != null) ElectricBlue.copy(alpha = 0.16f) else CrimsonRed.copy(alpha = 0.16f)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.PhoneAndroid,
+                    contentDescription = null,
+                    tint = if (phoneAccount != null) ElectricBlue else CrimsonRed,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (phoneAccount != null) {
+                        "Cuenta activa: ${phoneAccount.phoneE164}"
+                    } else {
+                        "Iniciar sesión / Registrarse"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (phoneAccount != null) {
+                        "${phoneAccount.savedPlaylistsCount} listas M3U • ${phoneAccount.savedAddonsCount} addons guardados (toca para respaldar)"
+                    } else {
+                        "Guarda tus listas M3U y addons con tu número de celular"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                contentDescription = null,
+                tint = if (phoneAccount != null) ElectricBlue else CrimsonRed
+            )
         }
     }
 }

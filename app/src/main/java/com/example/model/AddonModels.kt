@@ -82,7 +82,12 @@ data class AddonStreamOption(
     val addonName: String,
     val externalSubtitles: List<AddonSubtitleTrack> = emptyList(),
     val qualityTag: String = "",
-    val languageHint: String = ""
+    val languageHint: String = "",
+    val isTorrentP2P: Boolean = false,
+    val infoHash: String = "",
+    val fileIdx: Int? = null,
+    val magnetUri: String = "",
+    val trackers: List<String> = emptyList()
 )
 
 data class AddonStreamsFetchResult(
@@ -98,5 +103,60 @@ data class VodSourceOption(
     val headers: Map<String, String>,
     val sourceBadge: String,
     val externalSubtitles: List<AddonSubtitleTrack> = emptyList(),
-    val isFromM3u: Boolean = false
+    val isFromM3u: Boolean = false,
+    val isTorrentP2P: Boolean = false,
+    val infoHash: String = "",
+    val fileIdx: Int? = null,
+    val magnetUri: String = ""
 )
+
+data class VodWatchProgress(
+    val mediaKey: String,
+    val title: String,
+    val mediaType: String,
+    val posterUrl: String,
+    val backgroundUrl: String,
+    val releaseInfo: String,
+    val description: String,
+    val addonDbId: Long,
+    val addonMediaId: String,
+    val addonName: String,
+    val m3uChannelId: Long,
+    val episodeId: String,
+    val episodeSeason: Int,
+    val episodeNumber: Int,
+    val episodeTitle: String,
+    val lastStreamUrl: String,
+    val lastSourceBadge: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAtMillis: Long
+) {
+    val progressFraction: Float
+        get() = if (durationMs > 0L) {
+            (positionMs.toDouble() / durationMs.toDouble()).toFloat().coerceIn(0f, 1f)
+        } else 0f
+}
+
+data class PhoneAccountProfile(
+    val phoneE164: String,
+    val displayName: String,
+    val createdAtMillis: Long,
+    val updatedAtMillis: Long,
+    val savedPlaylistsCount: Int = 0,
+    val savedAddonsCount: Int = 0
+)
+
+enum class DebridProvider(val displayName: String) {
+    NONE("Sin Debrid"),
+    REAL_DEBRID("Real-Debrid"),
+    TORBOX("TorBox"),
+    ALLDEBRID("AllDebrid")
+}
+
+data class TorrentBridgeConfig(
+    val torrServerUrl: String = "",
+    val debridProvider: DebridProvider = DebridProvider.NONE,
+    val hasDebridToken: Boolean = false
+)
+
