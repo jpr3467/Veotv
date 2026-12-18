@@ -1662,7 +1662,7 @@ class MainViewModel(
         res.onSuccess { profile ->
             _importFeedback.update {
                 it.copy(
-                    successMessage = "Cuenta lista con ${profile.phoneE164} (sin PIN y hasta ${PhoneAccountProfile.MAX_SCREENS} pantallas)."
+                    successMessage = "Cuenta lista con ${profile.phoneE164} (hasta ${PhoneAccountProfile.MAX_SCREENS} pantallas)."
                 )
             }
         }

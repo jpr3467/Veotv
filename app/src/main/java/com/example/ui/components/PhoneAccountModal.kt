@@ -149,7 +149,7 @@ fun PhoneAccountDialog(
                     }
 
                     Text(
-                        text = "Solo necesitas tu número de celular (sin PIN) y puedes usarlo hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas entre celulares, tablets y TVs. Para copiar tus listas M3U, addons y Seguir viendo a otro dispositivo, exporta tu archivo .vortex.",
+                        text = "Solo necesitas tu número de celular y puedes usarlo hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas entre celulares, tablets y TVs. Para copiar tus listas M3U, addons y Seguir viendo a otro dispositivo, exporta tu archivo .vortex.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -161,6 +161,7 @@ fun PhoneAccountDialog(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
+                            .tvFocusOutline(RoundedCornerShape(50))
                             .testTag("export_vortex_backup_button"),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = ElectricBlue,
@@ -188,6 +189,7 @@ fun PhoneAccountDialog(
                         border = BorderStroke(1.dp, CrimsonRed.copy(alpha = 0.6f)),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .tvFocusOutline(RoundedCornerShape(50))
                             .testTag("phone_sign_out_button")
                     ) {
                         Text("Cerrar sesión en este equipo", color = CrimsonRed)
@@ -208,16 +210,18 @@ fun PhoneAccountDialog(
                                     containerColor = ElevatedNavy,
                                     labelColor = Color.White
                                 ),
-                                modifier = Modifier.testTag("phone_auth_mode_${option.name}")
+                                modifier = Modifier
+                                    .tvFocusOutline(RoundedCornerShape(8.dp))
+                                    .testTag("phone_auth_mode_${option.name}")
                             )
                         }
                     }
 
                     Text(
                         text = if (mode == PhoneAuthMode.REGISTER) {
-                            "Regístrate solo con tu número de celular (sin PIN). Podrás usarlo hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas y guardar tus listas M3U, addons y progreso."
+                            "Regístrate solo con tu número de celular. Podrás usarlo hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas entre celulares y TVs para guardar tus listas M3U, addons y progreso."
                         } else {
-                            "Ingresa solo con tu número de celular (sin PIN) hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas, o importa tu archivo .vortex desde otro celular o TV."
+                            "Ingresa solo con tu número de celular hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas, o importa tu archivo .vortex desde otro celular o TV."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -237,7 +241,8 @@ fun PhoneAccountDialog(
                                     selectedLabelColor = ObsidianBlack,
                                     containerColor = ElevatedNavy,
                                     labelColor = Color.White
-                                )
+                                ),
+                                modifier = Modifier.tvFocusOutline(RoundedCornerShape(8.dp))
                             )
                         }
                     }
@@ -306,6 +311,7 @@ fun PhoneAccountDialog(
                         border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.55f)),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .tvFocusOutline(RoundedCornerShape(50))
                             .testTag("import_vortex_backup_button")
                     ) {
                         Icon(Icons.Filled.CloudDownload, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(18.dp))
@@ -337,7 +343,9 @@ fun PhoneAccountDialog(
                         containerColor = ElectricBlue,
                         contentColor = ObsidianBlack
                     ),
-                    modifier = Modifier.testTag("confirm_phone_auth_button")
+                    modifier = Modifier
+                        .tvFocusOutline(RoundedCornerShape(50))
+                        .testTag("confirm_phone_auth_button")
                 ) {
                     if (isBusy) {
                         CircularProgressIndicator(
@@ -355,7 +363,10 @@ fun PhoneAccountDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.tvFocusOutline(RoundedCornerShape(50))
+            ) {
                 Text(if (activeProfile != null) "Cerrar" else "Cancelar")
             }
         }

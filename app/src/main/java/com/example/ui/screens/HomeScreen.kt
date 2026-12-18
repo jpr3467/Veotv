@@ -359,7 +359,7 @@ private fun PhoneAccountBannerCard(
                     text = if (phoneAccount != null) {
                         "${phoneAccount.savedPlaylistsCount} listas M3U • ${phoneAccount.savedAddonsCount} addons • ${phoneAccount.linkedScreensCount}/${phoneAccount.maxScreensAllowed} pantallas"
                     } else {
-                        "Solo con tu número de celular, sin PIN y hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas"
+                        "Solo con tu número de celular, hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

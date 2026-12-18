@@ -30,29 +30,11 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `phone crypto normalizes numbers, verifies pin, and encrypts portable vault`() {
+    fun `phone crypto normalizes and validates phone numbers`() {
         val normalized = PortableAccountCrypto.normalizePhoneNumber("+57", "300 123 4567")
         assertEquals("+573001234567", normalized)
         assertTrue(PortableAccountCrypto.isValidPhoneE164(normalized))
         assertFalse(PortableAccountCrypto.isValidPhoneE164("+123"))
-
-        val salt = PortableAccountCrypto.generateSaltBase64()
-        val pinHash = PortableAccountCrypto.hashPin(normalized, "4829", salt)
-        assertTrue(PortableAccountCrypto.verifyPin(normalized, "4829", salt, pinHash))
-        assertFalse(PortableAccountCrypto.verifyPin(normalized, "0000", salt, pinHash))
-
-        val payload = """{"playlists":[{"name":"Mi Lista","url":"https://tv.example.com/list.m3u"}]}"""
-        val envelope = PortableAccountCrypto.encryptPortableEnvelope(payload, normalized, "4829")
-        val decrypted = PortableAccountCrypto.decryptPortableEnvelope(envelope, normalized, "4829")
-        assertEquals(payload, decrypted)
-
-        var failedWrongPin = false
-        try {
-            PortableAccountCrypto.decryptPortableEnvelope(envelope, normalized, "9999")
-        } catch (_: Exception) {
-            failedWrongPin = true
-        }
-        assertTrue("Wrong PIN must fail GCM decryption", failedWrongPin)
     }
 
     @Test
@@ -246,14 +228,14 @@ class ExampleRobolectricTest {
         }
         assertTrue("Different phone number must be rejected", failedDifferentPhone)
 
-        val v1Envelope = PortableAccountCrypto.encryptPortableEnvelope(payload, phone, "1234")
-        var failedV1PinEnvelope = false
+        val legacyV1Envelope = """{"v":1,"phone":"$phone","salt":"c2FsdA==","iv":"aXY=","data":"ZGF0YQ=="}"""
+        var failedV1Envelope = false
         try {
-            PortableAccountCrypto.decryptPortableEnvelopeForPhone(v1Envelope, phone)
+            PortableAccountCrypto.decryptPortableEnvelopeForPhone(legacyV1Envelope, phone)
         } catch (_: Exception) {
-            failedV1PinEnvelope = true
+            failedV1Envelope = true
         }
-        assertTrue("Legacy v1 PIN envelope must be rejected by phone-only import", failedV1PinEnvelope)
+        assertTrue("Legacy v1 envelope must be rejected by phone-only import", failedV1Envelope)
     }
 
     @Test
