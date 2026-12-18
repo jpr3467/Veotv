@@ -246,7 +246,8 @@ class M3uAndSecurityTest {
             isTvDevice = true
         )
         assertEquals(96 * 1024 * 1024, midTv.targetBufferBytes)
-        assertTrue(midTv.enableTunneling)
+        assertFalse(midTv.enableTunneling)
+        assertEquals(1_000, midTv.bufferForPlaybackMs)
 
         val highPhone = com.example.player.PlaybackProfileSelector.selectBufferProfile(
             memoryClassMb = 512,

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -82,7 +83,10 @@ fun PhoneAccountDialog(
     onSignIn: suspend (countryCode: String, rawPhone: String) -> Result<Pair<PhoneAccountProfile, Int>>,
     onSignOut: () -> Unit,
     onRequestExportBackup: () -> Unit,
-    onRequestImportBackup: (countryCode: String, rawPhone: String) -> Unit
+    onRequestImportBackup: (countryCode: String, rawPhone: String) -> Unit,
+    onRestoreSavedItems: (suspend () -> Result<String>)? = null,
+    onBuildWifiBackup: (suspend () -> Result<String>)? = null,
+    onReceiveFromWifi: (suspend (hostAndPort: String, code: String, countryCode: String, rawPhone: String) -> Result<Unit>)? = null
 ) {
     val scope = rememberCoroutineScope()
     var mode by remember { mutableStateOf(initialMode) }
@@ -149,28 +153,75 @@ fun PhoneAccountDialog(
                     }
 
                     Text(
-                        text = "Solo necesitas tu número de celular y puedes usarlo hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas entre celulares, tablets y TVs. Para copiar tus listas M3U, addons y Seguir viendo a otro dispositivo, exporta tu archivo .vortex.",
+                        text = "Solo necesitas tu número de celular y puedes usarlo hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas. Para pasar tus listas M3U, addons y progreso a tu TV al instante usa Wi-Fi o exporta tu archivo .vortex.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    Button(
+                    if (onBuildWifiBackup != null) {
+                        WifiSendToTvSection(onBuildBackupEnvelope = onBuildWifiBackup)
+                    }
+
+                    if (onReceiveFromWifi != null) {
+                        val activeCc = remember(activeProfile.phoneE164) {
+                            COUNTRY_CODES.firstOrNull { activeProfile.phoneE164.startsWith(it.first) }?.first ?: "+57"
+                        }
+                        WifiReceiveFromPhoneSection(
+                            countryCode = activeCc,
+                            phoneInput = activeProfile.phoneE164,
+                            onReceiveFromWifi = onReceiveFromWifi,
+                            onSuccessDismiss = onDismiss
+                        )
+                    }
+
+                    if (onRestoreSavedItems != null) {
+                        OutlinedButton(
+                            onClick = {
+                                errorMsg = null
+                                isBusy = true
+                                scope.launch {
+                                    val res = onRestoreSavedItems()
+                                    isBusy = false
+                                    res.onFailure { err ->
+                                        errorMsg = err.message ?: "No se pudieron restaurar los elementos."
+                                    }
+                                }
+                            },
+                            enabled = !isBusy,
+                            border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .tvFocusOutline(RoundedCornerShape(50))
+                                .testTag("restore_saved_vault_button")
+                        ) {
+                            if (isBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = ElectricBlue,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Filled.Sync, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Restaurar listas y addons guardados", color = ElectricBlue)
+                        }
+                    }
+
+                    OutlinedButton(
                         onClick = {
                             errorMsg = null
                             onRequestExportBackup()
                         },
+                        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.55f)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .tvFocusOutline(RoundedCornerShape(50))
-                            .testTag("export_vortex_backup_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ElectricBlue,
-                            contentColor = ObsidianBlack
-                        )
+                            .testTag("export_vortex_backup_button")
                     ) {
-                        Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.CloudUpload, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Exportar respaldo para otro dispositivo", fontWeight = FontWeight.Bold)
+                        Text("Exportar archivo .vortex", color = ElectricBlue)
                     }
 
                     if (!errorMsg.isNullOrBlank()) {
@@ -297,6 +348,15 @@ fun PhoneAccountDialog(
                     }
 
                     HorizontalDivider(color = NavyOutline)
+
+                    if (onReceiveFromWifi != null) {
+                        WifiReceiveFromPhoneSection(
+                            countryCode = countryCode,
+                            phoneInput = phoneInput,
+                            onReceiveFromWifi = onReceiveFromWifi,
+                            onSuccessDismiss = onDismiss
+                        )
+                    }
 
                     OutlinedButton(
                         onClick = {

@@ -497,6 +497,7 @@ private fun VideoStage(
                 PlayerView(ctx).apply {
                     useController = false
                     keepScreenOn = true
+                    setShutterBackgroundColor(android.graphics.Color.BLACK)
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                     setKeepContentOnPlayerReset(true)
                     player = playerController.exoPlayer

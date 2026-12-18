@@ -316,5 +316,139 @@ class ExampleRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun `phone account vault preserves saved playlists and addons even when offline on sign in`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, VortexDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val passthroughCipher = object : com.example.security.CredentialCipher {
+            override fun encrypt(plainText: String): String = plainText
+            override fun decrypt(cipherText: String): String = cipherText
+        }
+        val offlineClient = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { throw java.io.IOException("Sin internet") }
+            .build()
+        try {
+            val iptvRepo = com.example.data.repository.IptvRepository(
+                context = context,
+                database = db,
+                cipher = passthroughCipher,
+                okHttpClient = offlineClient
+            )
+            val accountRepo = com.example.data.repository.PhoneAccountRepository(
+                context = context,
+                iptvRepository = iptvRepo,
+                database = db,
+                cipher = passthroughCipher
+            )
+
+            val phone = "+573009998877"
+            val payload = """
+                {
+                  "phoneE164": "$phone",
+                  "displayName": "Mi Cuenta",
+                  "vault": {
+                    "playlists": [
+                      {"name":"Deportes","sourceUrl":"https://iptv.example.com/deportes.m3u","epgUrl":"","userAgent":"","isActive":true},
+                      {"name":"Películas","sourceUrl":"https://iptv.example.com/pelis.m3u","epgUrl":"","userAgent":"","isActive":true}
+                    ],
+                    "addons": [
+                      {"addonId":"org.stremio.one","name":"Addon Uno","platform":"STREMIO","manifestUrl":"https://addon1.example.com/manifest.json","isEnabled":true},
+                      {"addonId":"org.nuvio.two","name":"Addon Dos","platform":"NUVIO","manifestUrl":"https://addon2.example.com/manifest.json","isEnabled":true}
+                    ],
+                    "vodProgress": [],
+                    "screens": ["tv-sala"]
+                  }
+                }
+            """.trimIndent()
+            val env = PortableAccountCrypto.encryptPortableEnvelopeForPhone(payload, phone)
+
+            // Import while offline: items cannot be downloaded yet, but must stay saved in the account!
+            val (imported, importSummary) = accountRepo.importPhoneBackup(env, "+57", "300 999 8877").getOrThrow()
+            assertEquals(2, imported.savedPlaylistsCount)
+            assertEquals(2, imported.savedAddonsCount)
+            assertEquals(4, importSummary.pendingCount)
+
+            // Sign out and sign back in while still offline: saved items MUST NOT disappear.
+            accountRepo.signOutPhoneAccount()
+            val (reSigned, reSignSummary) = accountRepo.signInPhoneAccount("+57", "300 999 8877").getOrThrow()
+            assertEquals(2, reSigned.savedPlaylistsCount)
+            assertEquals(2, reSigned.savedAddonsCount)
+            assertEquals(4, reSignSummary.pendingCount)
+
+            // Explicit delete removes only the chosen playlist and addon.
+            val afterDelPl = accountRepo.removePlaylistFromVault("https://iptv.example.com/deportes.m3u").getOrThrow()
+            assertEquals(1, afterDelPl?.savedPlaylistsCount)
+            val afterDelAd = accountRepo.removeAddonFromVault("https://addon1.example.com/manifest.json").getOrThrow()
+            assertEquals(1, afterDelAd?.savedAddonsCount)
+
+            // Export still contains the remaining playlist and addon.
+            val exported = accountRepo.exportPhoneBackup().getOrThrow()
+            val decrypted = PortableAccountCrypto.decryptPortableEnvelopeForPhone(exported, phone)
+            assertTrue(decrypted.contains("pelis.m3u"))
+            assertTrue(decrypted.contains("addon2.example.com"))
+            assertFalse(decrypted.contains("deportes.m3u"))
+            assertFalse(decrypted.contains("addon1.example.com"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `wifi sync validates lan hosts and transfers encrypted backup only with matching code`() = runTest {
+        assertEquals("192.168.1.25" to 8765, com.example.security.LocalWifiSyncClient.parseHostAndPort("192.168.1.25"))
+        assertEquals("192.168.1.25" to 9001, com.example.security.LocalWifiSyncClient.parseHostAndPort("http://192.168.1.25:9001/sync"))
+        assertNull(com.example.security.LocalWifiSyncClient.parseHostAndPort("example.com:8765"))
+        assertNull(com.example.security.LocalWifiSyncClient.parseHostAndPort("8.8.8.8:8765"))
+
+        val server = com.example.security.LocalWifiSyncServer()
+        try {
+            val payload = """{"v":2,"phone":"+573001112233","data":"ok"}"""
+            // Directly start loopback socket test via helper
+            val socket = java.net.ServerSocket(0).apply { soTimeout = 1_500 }
+            val port = socket.localPort
+            val testCode = "4829"
+            val thread = Thread {
+                socket.use { srv ->
+                    for (i in 0 until 2) {
+                        val client = runCatching { srv.accept() }.getOrNull() ?: break
+                        client.use { c ->
+                            val req = c.getInputStream().bufferedReader().readLine().orEmpty()
+                            val ok = req.contains("code=$testCode")
+                            val code = if (ok) "200 OK" else "403 Forbidden"
+                            val body = if (ok) payload else "Forbidden"
+                            val bytes = body.toByteArray(Charsets.UTF_8)
+                            c.getOutputStream().write(
+                                "HTTP/1.1 $code\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                    .toByteArray(Charsets.UTF_8)
+                            )
+                            c.getOutputStream().write(bytes)
+                            c.getOutputStream().flush()
+                        }
+                    }
+                }
+            }.apply { start() }
+
+            val okResult = com.example.security.LocalWifiSyncClient.fetchFromPhone("127.0.0.1:$port", testCode)
+            assertEquals(payload, okResult.getOrThrow())
+
+            val badResult = com.example.security.LocalWifiSyncClient.fetchFromPhone("127.0.0.1:$port", "0000")
+            assertTrue("Wrong code must fail", badResult.isFailure)
+
+            thread.join(2_000)
+        } finally {
+            server.stop()
+        }
+
+        val tvProfile = com.example.player.PlaybackProfileSelector.selectBufferProfile(
+            memoryClassMb = 384,
+            isLowRamDevice = false,
+            isTvDevice = true
+        )
+        assertFalse("TV tunneling should stay disabled by default to prevent box stalls", tvProfile.enableTunneling)
+        assertTrue("Fast TV startup buffer should be <= 1000ms", tvProfile.bufferForPlaybackMs <= 1_000)
+    }
 }
 

@@ -186,8 +186,8 @@ object PlaybackProfileSelector {
             isLowRamDevice || memoryClassMb <= 192 -> AdaptiveBufferProfile(
                 minBufferMs = 12_000,
                 maxBufferMs = 30_000,
-                bufferForPlaybackMs = 1_200,
-                bufferForPlaybackAfterRebufferMs = 2_500,
+                bufferForPlaybackMs = 800,
+                bufferForPlaybackAfterRebufferMs = 2_000,
                 targetBufferBytes = 48 * 1024 * 1024,
                 backBufferMs = 8_000,
                 enableTunneling = false
@@ -195,20 +195,21 @@ object PlaybackProfileSelector {
             memoryClassMb >= 384 -> AdaptiveBufferProfile(
                 minBufferMs = 20_000,
                 maxBufferMs = 60_000,
-                bufferForPlaybackMs = 1_500,
-                bufferForPlaybackAfterRebufferMs = 3_000,
+                bufferForPlaybackMs = 1_000,
+                bufferForPlaybackAfterRebufferMs = 2_500,
                 targetBufferBytes = 128 * 1024 * 1024,
                 backBufferMs = 15_000,
-                enableTunneling = isTvDevice
+                // Tunneling can stall/desync on many budget Amlogic/Rockchip TV boxes; async queueing + decoder fallback is smoother.
+                enableTunneling = false
             )
             else -> AdaptiveBufferProfile(
                 minBufferMs = 18_000,
                 maxBufferMs = 45_000,
-                bufferForPlaybackMs = 1_500,
-                bufferForPlaybackAfterRebufferMs = 3_000,
+                bufferForPlaybackMs = 1_000,
+                bufferForPlaybackAfterRebufferMs = 2_500,
                 targetBufferBytes = 96 * 1024 * 1024,
                 backBufferMs = 12_000,
-                enableTunneling = isTvDevice
+                enableTunneling = false
             )
         }
     }
@@ -254,8 +255,12 @@ class VortexPlayerController(
     private val scope: CoroutineScope
 ) {
     private val okHttpClient = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 10
+        })
+        .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
@@ -712,7 +717,10 @@ class VortexPlayerController(
                 else -> {
                     val extractorsFactory = DefaultExtractorsFactory()
                         .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
-                        .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES)
+                        .setTsExtractorFlags(
+                            DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                                DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                        )
                     DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
                         .createMediaSource(mediaItem)
                 }

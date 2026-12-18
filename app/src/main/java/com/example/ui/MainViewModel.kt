@@ -1425,8 +1425,10 @@ class MainViewModel(
             repository.deleteAddon(addonId)
             if (syncInfo != null) {
                 cloudSync?.deleteAddon(syncInfo.manifestUrl)
+                phoneAccountRepo.removeAddonFromVault(syncInfo.manifestUrl)
+            } else {
+                phoneAccountRepo.syncActiveVaultIfSignedIn()
             }
-            phoneAccountRepo.syncActiveVaultIfSignedIn()
             _importFeedback.value = ImportFeedbackState(successMessage = "Addon eliminado.")
             refreshAddonCatalogs(resetSkip = true)
             if (_vodDetail.value.title.isNotBlank()) {
@@ -1558,6 +1560,7 @@ class MainViewModel(
                 val updatedSync = repository.getPlaylistSyncInfo(playlist.id)
                 if (prevSync != null && updatedSync != null && !prevSync.sourceUrl.equals(updatedSync.sourceUrl, true)) {
                     cloudSync?.deletePlaylist(prevSync.sourceUrl)
+                    phoneAccountRepo.removePlaylistFromVault(prevSync.sourceUrl)
                 }
                 if (updatedSync != null) {
                     cloudSync?.upsertPlaylist(
@@ -1614,8 +1617,10 @@ class MainViewModel(
             repository.deletePlaylist(playlistId)
             if (info != null) {
                 cloudSync?.deletePlaylist(info.sourceUrl)
+                phoneAccountRepo.removePlaylistFromVault(info.sourceUrl)
+            } else {
+                phoneAccountRepo.syncActiveVaultIfSignedIn()
             }
-            phoneAccountRepo.syncActiveVaultIfSignedIn()
             _importFeedback.value = ImportFeedbackState(successMessage = "Lista eliminada.")
         }
     }
@@ -1674,21 +1679,43 @@ class MainViewModel(
         rawPhone: String
     ): Result<Pair<PhoneAccountProfile, Int>> {
         val res = phoneAccountRepo.signInPhoneAccount(countryCode, rawPhone)
-        res.onSuccess { (profile, restoredCount) ->
-            if (restoredCount > 0) {
+        res.onSuccess { (profile, summary) ->
+            if (summary.restoredCount > 0) {
                 refreshAddonCatalogs(resetSkip = true)
             }
-            _importFeedback.update {
-                it.copy(
-                    successMessage = if (restoredCount > 0) {
-                        "Sesión iniciada (${profile.phoneE164}). Se restauraron $restoredCount elementos."
-                    } else {
-                        "Sesión iniciada con ${profile.phoneE164} (${profile.linkedScreensCount}/${profile.maxScreensAllowed} pantallas)."
-                    }
-                )
+            val msg = when {
+                summary.restoredCount > 0 && summary.pendingCount > 0 ->
+                    "Sesión iniciada (${profile.phoneE164}). Restaurados ${summary.restoredCount}; ${summary.pendingCount} siguen guardados pendientes por red."
+                summary.restoredCount > 0 ->
+                    "Sesión iniciada (${profile.phoneE164}). Se restauraron ${summary.restoredCount} listas/addons."
+                summary.pendingCount > 0 ->
+                    "Sesión iniciada (${profile.phoneE164}). ${summary.pendingCount} listas/addons siguen guardados en tu cuenta (reintenta con internet)."
+                else ->
+                    "Sesión iniciada con ${profile.phoneE164} (${profile.linkedScreensCount}/${profile.maxScreensAllowed} pantallas)."
             }
+            _importFeedback.update { it.copy(successMessage = msg) }
         }
-        return res
+        return res.map { (profile, summary) -> profile to summary.restoredCount }
+    }
+
+    suspend fun restorePhoneAccountSavedItems(): Result<String> {
+        return phoneAccountRepo.restoreActiveVaultNow().map { (profile, summary) ->
+            if (summary.restoredCount > 0) {
+                refreshAddonCatalogs(resetSkip = true)
+            }
+            val msg = when {
+                summary.restoredCount > 0 && summary.pendingCount > 0 ->
+                    "Se restauraron ${summary.restoredCount} elementos (${summary.pendingCount} pendientes por red, siguen guardados)."
+                summary.restoredCount > 0 ->
+                    "Se restauraron ${summary.restoredCount} listas/addons de tu cuenta."
+                summary.pendingCount > 0 ->
+                    "${summary.pendingCount} listas/addons siguen guardados; revisa tu conexión para descargarlos."
+                else ->
+                    "Tu cuenta ya tiene al día ${profile.savedPlaylistsCount} listas M3U y ${profile.savedAddonsCount} addons."
+            }
+            _importFeedback.update { it.copy(successMessage = msg) }
+            msg
+        }
     }
 
     fun signOutPhoneAccount() {
@@ -1706,17 +1733,33 @@ class MainViewModel(
         rawPhone: String
     ): Result<Pair<PhoneAccountProfile, Int>> {
         val res = phoneAccountRepo.importPhoneBackup(envelopeJson, countryCode, rawPhone)
-        res.onSuccess { (profile, restoredCount) ->
-            if (restoredCount > 0) {
+        res.onSuccess { (profile, summary) ->
+            if (summary.restoredCount > 0) {
                 refreshAddonCatalogs(resetSkip = true)
             }
-            _importFeedback.update {
-                it.copy(
-                    successMessage = "Respaldo de ${profile.phoneE164} restaurado ($restoredCount elementos)."
-                )
+            val msg = if (summary.pendingCount > 0) {
+                "Respaldo de ${profile.phoneE164} guardado (${summary.restoredCount} restaurados, ${summary.pendingCount} pendientes por red)."
+            } else {
+                "Respaldo de ${profile.phoneE164} restaurado (${summary.restoredCount} elementos)."
             }
+            _importFeedback.update { it.copy(successMessage = msg) }
         }
-        return res
+        return res.map { (profile, summary) -> profile to summary.restoredCount }
+    }
+
+    suspend fun receivePhoneBackupFromWifi(
+        hostAndPort: String,
+        code: String,
+        countryCode: String,
+        rawPhone: String
+    ): Result<Unit> {
+        val fetched = com.example.security.LocalWifiSyncClient.fetchFromPhone(hostAndPort, code)
+        val envelopeJson = fetched.getOrElse { return Result.failure(it) }
+        return importPhoneBackupEnvelope(
+            envelopeJson = envelopeJson,
+            countryCode = countryCode,
+            rawPhone = rawPhone
+        ).map { Unit }
     }
 
     fun clearFeedback() {

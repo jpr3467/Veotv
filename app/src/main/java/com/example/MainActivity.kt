@@ -1150,7 +1150,10 @@ fun VortexTvApp(
             onRequestImportBackup = { cc, rawPhone ->
                 pendingImportParams = Pair(cc, rawPhone)
                 importBackupLauncher.launch(arrayOf("*/*"))
-            }
+            },
+            onRestoreSavedItems = viewModel::restorePhoneAccountSavedItems,
+            onBuildWifiBackup = viewModel::exportPhoneBackupEnvelope,
+            onReceiveFromWifi = viewModel::receivePhoneBackupFromWifi
         )
     }
 }
