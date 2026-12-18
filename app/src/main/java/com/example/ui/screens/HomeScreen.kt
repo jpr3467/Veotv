@@ -357,9 +357,9 @@ private fun PhoneAccountBannerCard(
                 )
                 Text(
                     text = if (phoneAccount != null) {
-                        "${phoneAccount.savedPlaylistsCount} listas M3U • ${phoneAccount.savedAddonsCount} addons guardados (toca para respaldar)"
+                        "${phoneAccount.savedPlaylistsCount} listas M3U • ${phoneAccount.savedAddonsCount} addons • ${phoneAccount.linkedScreensCount}/${phoneAccount.maxScreensAllowed} pantallas"
                     } else {
-                        "Guarda tus listas M3U y addons con tu número de celular"
+                        "Solo con tu número de celular, sin PIN y hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

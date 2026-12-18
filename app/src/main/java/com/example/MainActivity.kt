@@ -269,7 +269,7 @@ fun VortexTvApp(
     var pendingFileCallback by remember { mutableStateOf<((Uri, String) -> Unit)?>(null) }
     var showPhoneAccountDialog by remember { mutableStateOf(false) }
     var pendingExportJson by remember { mutableStateOf<String?>(null) }
-    var pendingImportParams by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var pendingImportParams by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -283,7 +283,7 @@ fun VortexTvApp(
                         out.write(json.toByteArray(Charsets.UTF_8))
                     } ?: error("No se pudo escribir el archivo.")
                 }.onSuccess {
-                    snackbarHostState.showSnackbar("Respaldo cifrado guardado (.vortex).")
+                    snackbarHostState.showSnackbar("Respaldo guardado (.vortex) para tus pantallas.")
                 }.onFailure { err ->
                     snackbarHostState.showSnackbar(err.localizedMessage ?: "No se pudo guardar el respaldo.")
                 }
@@ -308,8 +308,7 @@ fun VortexTvApp(
                     val res = viewModel.importPhoneBackupEnvelope(
                         envelopeJson = rawJson,
                         countryCode = params.first,
-                        rawPhone = params.second,
-                        pin = params.third
+                        rawPhone = params.second
                     )
                     res.onSuccess { showPhoneAccountDialog = false }
                         .onFailure { err ->
@@ -1135,9 +1134,9 @@ fun VortexTvApp(
             onRegister = viewModel::registerPhoneAccount,
             onSignIn = viewModel::signInPhoneAccount,
             onSignOut = viewModel::signOutPhoneAccount,
-            onRequestExportBackup = { pin ->
+            onRequestExportBackup = {
                 coroutineScope.launch {
-                    viewModel.exportPhoneBackupEnvelope(pin)
+                    viewModel.exportPhoneBackupEnvelope()
                         .onSuccess { json ->
                             pendingExportJson = json
                             val digits = uiState.phoneAccount?.phoneE164?.filter { it.isDigit() }.orEmpty().takeLast(6)
@@ -1148,8 +1147,8 @@ fun VortexTvApp(
                         }
                 }
             },
-            onRequestImportBackup = { cc, rawPhone, pin ->
-                pendingImportParams = Triple(cc, rawPhone, pin)
+            onRequestImportBackup = { cc, rawPhone ->
+                pendingImportParams = Pair(cc, rawPhone)
                 importBackupLauncher.launch(arrayOf("*/*"))
             }
         )

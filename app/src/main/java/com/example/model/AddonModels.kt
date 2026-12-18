@@ -144,8 +144,14 @@ data class PhoneAccountProfile(
     val createdAtMillis: Long,
     val updatedAtMillis: Long,
     val savedPlaylistsCount: Int = 0,
-    val savedAddonsCount: Int = 0
-)
+    val savedAddonsCount: Int = 0,
+    val linkedScreensCount: Int = 1,
+    val maxScreensAllowed: Int = MAX_SCREENS
+) {
+    companion object {
+        const val MAX_SCREENS = 7
+    }
+}
 
 enum class DebridProvider(val displayName: String) {
     NONE("Sin Debrid"),

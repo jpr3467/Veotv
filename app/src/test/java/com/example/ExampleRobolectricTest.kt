@@ -228,5 +228,111 @@ class ExampleRobolectricTest {
         assertEquals(1, detail.episodes.first().episode)
         assertEquals(2, detail.episodes.last().episode)
     }
+
+    @Test
+    fun `phone crypto v2 encrypts and decrypts portable vault without pin`() {
+        val phone = PortableAccountCrypto.normalizePhoneNumber("+57", "300 555 0199")
+        val payload = """{"phoneE164":"$phone","displayName":"Vortex","vault":{"screens":["tv1","tv2","phone1","tablet1"]}}"""
+
+        val v2Envelope = PortableAccountCrypto.encryptPortableEnvelopeForPhone(payload, phone)
+        val decrypted = PortableAccountCrypto.decryptPortableEnvelopeForPhone(v2Envelope, phone)
+        assertEquals(payload, decrypted)
+
+        var failedDifferentPhone = false
+        try {
+            PortableAccountCrypto.decryptPortableEnvelopeForPhone(v2Envelope, "+573001112233")
+        } catch (_: Exception) {
+            failedDifferentPhone = true
+        }
+        assertTrue("Different phone number must be rejected", failedDifferentPhone)
+
+        val v1Envelope = PortableAccountCrypto.encryptPortableEnvelope(payload, phone, "1234")
+        var failedV1PinEnvelope = false
+        try {
+            PortableAccountCrypto.decryptPortableEnvelopeForPhone(v1Envelope, phone)
+        } catch (_: Exception) {
+            failedV1PinEnvelope = true
+        }
+        assertTrue("Legacy v1 PIN envelope must be rejected by phone-only import", failedV1PinEnvelope)
+    }
+
+    @Test
+    fun `phone account repository allows phone-only sign in up to 7 screens and rejects 8th`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, VortexDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val passthroughCipher = object : com.example.security.CredentialCipher {
+            override fun encrypt(plainText: String): String = plainText
+            override fun decrypt(cipherText: String): String = cipherText
+        }
+        try {
+            val iptvRepo = com.example.data.repository.IptvRepository(
+                context = context,
+                database = db,
+                cipher = passthroughCipher
+            )
+            val accountRepo = com.example.data.repository.PhoneAccountRepository(
+                context = context,
+                iptvRepository = iptvRepo,
+                database = db,
+                cipher = passthroughCipher
+            )
+
+            val registered = accountRepo.registerPhoneAccount("+57", "310 123 4567", "Casa").getOrThrow()
+            assertEquals("+573101234567", registered.phoneE164)
+            assertEquals(7, registered.maxScreensAllowed)
+
+            val signedIn = accountRepo.signInPhoneAccount("+57", "310 123 4567").getOrThrow().first
+            assertEquals("+573101234567", signedIn.phoneE164)
+            assertEquals(1, signedIn.linkedScreensCount)
+            assertEquals(7, signedIn.maxScreensAllowed)
+
+            // 6 other screens + this device = exactly 7 screens (allowed).
+            val sevenScreensPayload = """
+                {
+                  "phoneE164": "+573101234567",
+                  "displayName": "Casa",
+                  "vault": {
+                    "playlists": [],
+                    "addons": [],
+                    "vodProgress": [],
+                    "screens": ["tv-1", "tv-2", "tv-3", "cel-1", "cel-2", "tab-1"]
+                  }
+                }
+            """.trimIndent()
+            val sevenEnvelope = PortableAccountCrypto.encryptPortableEnvelopeForPhone(sevenScreensPayload, "+573101234567")
+            val importedSeven = accountRepo.importPhoneBackup(sevenEnvelope, "+57", "310 123 4567").getOrThrow().first
+            assertEquals(7, importedSeven.linkedScreensCount)
+            assertEquals(7, importedSeven.maxScreensAllowed)
+
+            // Re-signing in on an already-linked screen still succeeds and stays at 7.
+            val resignedIn = accountRepo.signInPhoneAccount("+57", "310 123 4567").getOrThrow().first
+            assertEquals(7, resignedIn.linkedScreensCount)
+
+            // 7 other screens + this device = 8 distinct screens (rejected).
+            val eightScreensPayload = """
+                {
+                  "phoneE164": "+573101234567",
+                  "displayName": "Casa",
+                  "vault": {
+                    "playlists": [],
+                    "addons": [],
+                    "vodProgress": [],
+                    "screens": ["tv-1", "tv-2", "tv-3", "cel-1", "cel-2", "tab-1", "tv-4"]
+                  }
+                }
+            """.trimIndent()
+            val eightEnvelope = PortableAccountCrypto.encryptPortableEnvelopeForPhone(eightScreensPayload, "+573101234567")
+            val eighthResult = accountRepo.importPhoneBackup(eightEnvelope, "+57", "310 123 4567")
+            assertTrue("8th screen must be rejected", eighthResult.isFailure)
+            assertTrue(
+                "Error message should mention 7 screens limit",
+                eighthResult.exceptionOrNull()?.message?.contains("7") == true
+            )
+        } finally {
+            db.close()
+        }
+    }
 }
 

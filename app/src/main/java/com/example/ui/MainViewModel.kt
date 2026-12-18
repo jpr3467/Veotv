@@ -1656,13 +1656,14 @@ class MainViewModel(
     suspend fun registerPhoneAccount(
         countryCode: String,
         rawPhone: String,
-        pin: String,
         displayName: String
     ): Result<PhoneAccountProfile> {
-        val res = phoneAccountRepo.registerPhoneAccount(countryCode, rawPhone, pin, displayName)
+        val res = phoneAccountRepo.registerPhoneAccount(countryCode, rawPhone, displayName)
         res.onSuccess { profile ->
             _importFeedback.update {
-                it.copy(successMessage = "Cuenta registrada con ${profile.phoneE164}. Tus listas y addons están protegidos.")
+                it.copy(
+                    successMessage = "Cuenta lista con ${profile.phoneE164} (sin PIN y hasta ${PhoneAccountProfile.MAX_SCREENS} pantallas)."
+                )
             }
         }
         return res
@@ -1670,10 +1671,9 @@ class MainViewModel(
 
     suspend fun signInPhoneAccount(
         countryCode: String,
-        rawPhone: String,
-        pin: String
+        rawPhone: String
     ): Result<Pair<PhoneAccountProfile, Int>> {
-        val res = phoneAccountRepo.signInPhoneAccount(countryCode, rawPhone, pin)
+        val res = phoneAccountRepo.signInPhoneAccount(countryCode, rawPhone)
         res.onSuccess { (profile, restoredCount) ->
             if (restoredCount > 0) {
                 refreshAddonCatalogs(resetSkip = true)
@@ -1683,7 +1683,7 @@ class MainViewModel(
                     successMessage = if (restoredCount > 0) {
                         "Sesión iniciada (${profile.phoneE164}). Se restauraron $restoredCount elementos."
                     } else {
-                        "Sesión iniciada con ${profile.phoneE164}."
+                        "Sesión iniciada con ${profile.phoneE164} (${profile.linkedScreensCount}/${profile.maxScreensAllowed} pantallas)."
                     }
                 )
             }
@@ -1696,17 +1696,16 @@ class MainViewModel(
         _importFeedback.update { it.copy(successMessage = "Sesión de celular cerrada.") }
     }
 
-    suspend fun exportPhoneBackupEnvelope(pin: String): Result<String> {
-        return phoneAccountRepo.exportEncryptedBackup(pin)
+    suspend fun exportPhoneBackupEnvelope(): Result<String> {
+        return phoneAccountRepo.exportPhoneBackup()
     }
 
     suspend fun importPhoneBackupEnvelope(
         envelopeJson: String,
         countryCode: String,
-        rawPhone: String,
-        pin: String
+        rawPhone: String
     ): Result<Pair<PhoneAccountProfile, Int>> {
-        val res = phoneAccountRepo.importEncryptedBackup(envelopeJson, countryCode, rawPhone, pin)
+        val res = phoneAccountRepo.importPhoneBackup(envelopeJson, countryCode, rawPhone)
         res.onSuccess { (profile, restoredCount) ->
             if (restoredCount > 0) {
                 refreshAddonCatalogs(resetSkip = true)

@@ -18,7 +18,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material3.AlertDialog
@@ -48,7 +47,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.model.PhoneAccountProfile
 import com.example.ui.theme.CrimsonRed
@@ -80,17 +78,16 @@ fun PhoneAccountDialog(
     activeProfile: PhoneAccountProfile?,
     initialMode: PhoneAuthMode = PhoneAuthMode.REGISTER,
     onDismiss: () -> Unit,
-    onRegister: suspend (countryCode: String, rawPhone: String, pin: String, displayName: String) -> Result<PhoneAccountProfile>,
-    onSignIn: suspend (countryCode: String, rawPhone: String, pin: String) -> Result<Pair<PhoneAccountProfile, Int>>,
+    onRegister: suspend (countryCode: String, rawPhone: String, displayName: String) -> Result<PhoneAccountProfile>,
+    onSignIn: suspend (countryCode: String, rawPhone: String) -> Result<Pair<PhoneAccountProfile, Int>>,
     onSignOut: () -> Unit,
-    onRequestExportBackup: (pin: String) -> Unit,
-    onRequestImportBackup: (countryCode: String, rawPhone: String, pin: String) -> Unit
+    onRequestExportBackup: () -> Unit,
+    onRequestImportBackup: (countryCode: String, rawPhone: String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var mode by remember { mutableStateOf(initialMode) }
     var countryCode by remember { mutableStateOf("+57") }
     var phoneInput by remember { mutableStateOf("") }
-    var pinInput by remember { mutableStateOf("") }
     var nameInput by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -143,36 +140,24 @@ fun PhoneAccountDialog(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Text(
+                                text = "Pantallas: ${activeProfile.linkedScreensCount} de ${activeProfile.maxScreensAllowed}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ElectricBlue
+                            )
                         }
                     }
 
                     Text(
-                        text = "Tus listas M3U, addons Stremio/Nuvio y progreso de Seguir viendo se guardan automáticamente con tu número. Para pasarlos a otro celular o TV, exporta un archivo .vortex cifrado con tu PIN.",
+                        text = "Solo necesitas tu número de celular (sin PIN) y puedes usarlo hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas entre celulares, tablets y TVs. Para copiar tus listas M3U, addons y Seguir viendo a otro dispositivo, exporta tu archivo .vortex.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    OutlinedTextField(
-                        value = pinInput,
-                        onValueChange = { if (it.length <= 8) pinInput = it },
-                        label = { Text("Confirma tu PIN para exportar (.vortex)") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = ElectricBlue) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("export_pin_input")
-                    )
-
                     Button(
                         onClick = {
-                            if (pinInput.trim().length < 4) {
-                                errorMsg = "Ingresa tu PIN de 4 a 8 dígitos para cifrar el respaldo."
-                            } else {
-                                errorMsg = null
-                                onRequestExportBackup(pinInput.trim())
-                            }
+                            errorMsg = null
+                            onRequestExportBackup()
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -230,9 +215,9 @@ fun PhoneAccountDialog(
 
                     Text(
                         text = if (mode == PhoneAuthMode.REGISTER) {
-                            "Registra tu número de celular y un PIN de 4 a 8 dígitos. Tus listas M3U, addons y progreso quedarán protegidos bajo tu número."
+                            "Regístrate solo con tu número de celular (sin PIN). Podrás usarlo hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas y guardar tus listas M3U, addons y progreso."
                         } else {
-                            "Inicia sesión con tu número de celular y PIN para restaurar tus listas M3U y addons, o importa tu archivo .vortex desde otro dispositivo."
+                            "Ingresa solo con tu número de celular (sin PIN) hasta en ${PhoneAccountProfile.MAX_SCREENS} pantallas, o importa tu archivo .vortex desde otro celular o TV."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -291,23 +276,6 @@ fun PhoneAccountDialog(
                         )
                     }
 
-                    OutlinedTextField(
-                        value = pinInput,
-                        onValueChange = { ch -> pinInput = ch.filter { !it.isWhitespace() }.take(8) },
-                        label = { Text("PIN de seguridad (4-8 caracteres)") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = ElectricBlue) },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ElectricBlue,
-                            unfocusedBorderColor = NavyOutline
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("phone_pin_input")
-                    )
-
                     if (!errorMsg.isNullOrBlank()) {
                         Surface(
                             color = CrimsonRed.copy(alpha = 0.16f),
@@ -327,11 +295,11 @@ fun PhoneAccountDialog(
 
                     OutlinedButton(
                         onClick = {
-                            if (phoneInput.isBlank() || pinInput.trim().length < 4) {
-                                errorMsg = "Ingresa primero tu número y PIN para abrir tu respaldo .vortex."
+                            if (phoneInput.isBlank()) {
+                                errorMsg = "Ingresa primero tu número de celular para abrir tu respaldo .vortex."
                             } else {
                                 errorMsg = null
-                                onRequestImportBackup(countryCode, phoneInput, pinInput.trim())
+                                onRequestImportBackup(countryCode, phoneInput)
                             }
                         },
                         enabled = !isBusy,
@@ -355,16 +323,16 @@ fun PhoneAccountDialog(
                         isBusy = true
                         scope.launch {
                             val res = if (mode == PhoneAuthMode.REGISTER) {
-                                onRegister(countryCode, phoneInput, pinInput, nameInput).map { Unit }
+                                onRegister(countryCode, phoneInput, nameInput).map { Unit }
                             } else {
-                                onSignIn(countryCode, phoneInput, pinInput).map { Unit }
+                                onSignIn(countryCode, phoneInput).map { Unit }
                             }
                             isBusy = false
                             res.onSuccess { onDismiss() }
                                 .onFailure { err -> errorMsg = err.message ?: "Error al procesar la cuenta." }
                         }
                     },
-                    enabled = !isBusy && phoneInput.isNotBlank() && pinInput.length >= 4,
+                    enabled = !isBusy && phoneInput.isNotBlank(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ElectricBlue,
                         contentColor = ObsidianBlack

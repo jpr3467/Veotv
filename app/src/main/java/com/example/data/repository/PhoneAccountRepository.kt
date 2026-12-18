@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.os.Build
 import com.example.data.local.PhoneAccountEntity
 import com.example.data.local.VortexDatabase
 import com.example.model.AddonPlatform
@@ -16,11 +17,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 /**
- * Manages phone-number user accounts, PIN authentication, automatic local vault backups
- * of M3U playlists + Stremio/Nuvio addons + VOD progress, and encrypted portable backups
- * so users can sign in with their phone number across sessions and devices.
+ * Manages phone-number-only user accounts (no PIN required) allowing up to 7 linked screens
+ * (phones/tablets/TVs), automatic local vault backups of M3U playlists +
+ * Stremio/Nuvio addons + VOD progress, and portable encrypted .vortex snapshots.
  */
 class PhoneAccountRepository(
     context: Context,
@@ -51,7 +53,6 @@ class PhoneAccountRepository(
     suspend fun registerPhoneAccount(
         countryCode: String,
         rawPhone: String,
-        pin: String,
         displayName: String
     ): Result<PhoneAccountProfile> = withContext(Dispatchers.IO) {
         runCatching {
@@ -59,25 +60,37 @@ class PhoneAccountRepository(
             require(PortableAccountCrypto.isValidPhoneE164(phoneE164)) {
                 "Ingresa un número de celular válido (ej. 3001234567)."
             }
-            val cleanPin = pin.trim()
-            require(cleanPin.length in 4..8) {
-                "El PIN de seguridad debe tener entre 4 y 8 caracteres."
-            }
-            if (accountDao.getAccount(phoneE164) != null) {
-                throw IllegalStateException("El número $phoneE164 ya está registrado. Usa Iniciar sesión.")
+            val existing = accountDao.getAccount(phoneE164)
+            if (existing != null) {
+                val restoredVault = runCatching { cipher.decrypt(existing.encryptedVaultJson) }.getOrDefault("")
+                val screens = mergeScreenIds(extractScreensFromVault(restoredVault))
+                restoreVaultIntoLibrary(restoredVault)
+                val now = System.currentTimeMillis()
+                val mergedVault = buildVaultJsonString(screens)
+                val updatedEntity = existing.copy(
+                    displayName = displayName.trim().ifBlank { existing.displayName }.take(60),
+                    pinSalt = "",
+                    pinHash = "",
+                    encryptedVaultJson = cipher.encrypt(mergedVault),
+                    updatedAtMillis = now
+                )
+                accountDao.upsertAccount(updatedEntity)
+                prefs.edit().putString(KEY_ACTIVE_PHONE, phoneE164).apply()
+                val profile = updatedEntity.toProfile()
+                _activeProfile.value = profile
+                return@runCatching profile
             }
 
-            val salt = PortableAccountCrypto.generateSaltBase64()
-            val hash = PortableAccountCrypto.hashPin(phoneE164, cleanPin, salt)
             val now = System.currentTimeMillis()
-            val vaultPlain = buildVaultJsonString()
+            val screens = mergeScreenIds(emptyList())
+            val vaultPlain = buildVaultJsonString(screens)
             val encryptedVault = cipher.encrypt(vaultPlain)
 
             val entity = PhoneAccountEntity(
                 phoneE164 = phoneE164,
                 displayName = displayName.trim().ifBlank { "Usuario $phoneE164" }.take(60),
-                pinSalt = salt,
-                pinHash = hash,
+                pinSalt = "",
+                pinHash = "",
                 encryptedVaultJson = encryptedVault,
                 createdAtMillis = now,
                 updatedAtMillis = now
@@ -93,34 +106,45 @@ class PhoneAccountRepository(
 
     suspend fun signInPhoneAccount(
         countryCode: String,
-        rawPhone: String,
-        pin: String
+        rawPhone: String
     ): Result<Pair<PhoneAccountProfile, Int>> = withContext(Dispatchers.IO) {
         runCatching {
             val phoneE164 = PortableAccountCrypto.normalizePhoneNumber(countryCode, rawPhone)
             require(PortableAccountCrypto.isValidPhoneE164(phoneE164)) {
                 "Ingresa un número de celular válido."
             }
-            val cleanPin = pin.trim()
-            require(cleanPin.length in 4..8) {
-                "Ingresa tu PIN de 4 a 8 caracteres."
-            }
-            val entity = accountDao.getAccount(phoneE164)
-                ?: throw IllegalStateException("No existe una cuenta local para $phoneE164 en este dispositivo. Regístrate o importa tu respaldo.")
+            val existing = accountDao.getAccount(phoneE164)
+            val now = System.currentTimeMillis()
 
-            if (!PortableAccountCrypto.verifyPin(phoneE164, cleanPin, entity.pinSalt, entity.pinHash)) {
-                throw IllegalArgumentException("PIN incorrecto para $phoneE164.")
+            if (existing == null) {
+                // Phone-only access: create the account on this screen immediately (up to 7 screens).
+                val screens = mergeScreenIds(emptyList())
+                val vaultPlain = buildVaultJsonString(screens)
+                val entity = PhoneAccountEntity(
+                    phoneE164 = phoneE164,
+                    displayName = "Usuario $phoneE164",
+                    pinSalt = "",
+                    pinHash = "",
+                    encryptedVaultJson = cipher.encrypt(vaultPlain),
+                    createdAtMillis = now,
+                    updatedAtMillis = now
+                )
+                accountDao.upsertAccount(entity)
+                prefs.edit().putString(KEY_ACTIVE_PHONE, phoneE164).apply()
+                val profile = entity.toProfile()
+                _activeProfile.value = profile
+                return@runCatching profile to 0
             }
 
-            val restoredCount = restoreVaultIntoLibrary(cipher.decrypt(entity.encryptedVaultJson))
+            val decryptedVault = runCatching { cipher.decrypt(existing.encryptedVaultJson) }.getOrDefault("")
+            val screens = mergeScreenIds(extractScreensFromVault(decryptedVault))
+            val restoredCount = restoreVaultIntoLibrary(decryptedVault)
             prefs.edit().putString(KEY_ACTIVE_PHONE, phoneE164).apply()
 
-            // Re-sync merged state back into the account vault
-            val mergedVault = buildVaultJsonString()
-            val now = System.currentTimeMillis()
+            val mergedVault = buildVaultJsonString(screens)
             accountDao.updateVault(phoneE164, cipher.encrypt(mergedVault), now)
 
-            val refreshed = accountDao.getAccount(phoneE164) ?: entity
+            val refreshed = accountDao.getAccount(phoneE164) ?: existing
             val profile = refreshed.toProfile()
             _activeProfile.value = profile
             profile to restoredCount
@@ -132,7 +156,10 @@ class PhoneAccountRepository(
             val phone = prefs.getString(KEY_ACTIVE_PHONE, null).orEmpty()
             if (phone.isBlank()) return@runCatching null
             val existing = accountDao.getAccount(phone) ?: return@runCatching null
-            val vaultPlain = buildVaultJsonString()
+            val currentScreens = mergeScreenIds(
+                extractScreensFromVault(runCatching { cipher.decrypt(existing.encryptedVaultJson) }.getOrDefault(""))
+            )
+            val vaultPlain = buildVaultJsonString(currentScreens)
             val now = System.currentTimeMillis()
             accountDao.updateVault(phone, cipher.encrypt(vaultPlain), now)
             val updated = accountDao.getAccount(phone) ?: existing
@@ -142,17 +169,16 @@ class PhoneAccountRepository(
         }
     }
 
-    suspend fun exportEncryptedBackup(pin: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun exportPhoneBackup(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val phone = _activeProfile.value?.phoneE164
-                ?: throw IllegalStateException("Primero inicia sesión o regístrate con tu número de celular.")
+                ?: throw IllegalStateException("Primero ingresa con tu número de celular.")
             val entity = accountDao.getAccount(phone)
                 ?: throw IllegalStateException("Cuenta no encontrada.")
-            val cleanPin = pin.trim()
-            if (!PortableAccountCrypto.verifyPin(phone, cleanPin, entity.pinSalt, entity.pinHash)) {
-                throw IllegalArgumentException("El PIN ingresado no coincide con tu cuenta.")
-            }
-            val latestVault = buildVaultJsonString()
+            val currentScreens = mergeScreenIds(
+                extractScreensFromVault(runCatching { cipher.decrypt(entity.encryptedVaultJson) }.getOrDefault(""))
+            )
+            val latestVault = buildVaultJsonString(currentScreens)
             accountDao.updateVault(phone, cipher.encrypt(latestVault), System.currentTimeMillis())
 
             val payload = JSONObject().apply {
@@ -160,43 +186,37 @@ class PhoneAccountRepository(
                 put("displayName", entity.displayName)
                 put("vault", JSONObject(latestVault))
             }.toString()
-            PortableAccountCrypto.encryptPortableEnvelope(payload, phone, cleanPin)
+            PortableAccountCrypto.encryptPortableEnvelopeForPhone(payload, phone)
         }
     }
 
-    suspend fun importEncryptedBackup(
+    suspend fun importPhoneBackup(
         envelopeJson: String,
         countryCode: String,
-        rawPhone: String,
-        pin: String
+        rawPhone: String
     ): Result<Pair<PhoneAccountProfile, Int>> = withContext(Dispatchers.IO) {
         runCatching {
             val phoneE164 = PortableAccountCrypto.normalizePhoneNumber(countryCode, rawPhone)
             require(PortableAccountCrypto.isValidPhoneE164(phoneE164)) {
                 "Ingresa un número de celular válido."
             }
-            val cleanPin = pin.trim()
-            require(cleanPin.length in 4..8) {
-                "Ingresa el PIN de tu respaldo (4 a 8 caracteres)."
-            }
 
-            val decrypted = PortableAccountCrypto.decryptPortableEnvelope(envelopeJson, phoneE164, cleanPin)
+            val decrypted = PortableAccountCrypto.decryptPortableEnvelopeForPhone(envelopeJson, phoneE164)
             val obj = JSONObject(decrypted)
             val displayName = obj.optString("displayName").ifBlank { "Usuario $phoneE164" }
             val vaultObj = obj.optJSONObject("vault") ?: JSONObject()
             val vaultStr = vaultObj.toString()
 
+            val screens = mergeScreenIds(extractScreensFromVault(vaultStr))
             val restoredCount = restoreVaultIntoLibrary(vaultStr)
 
-            val salt = PortableAccountCrypto.generateSaltBase64()
-            val hash = PortableAccountCrypto.hashPin(phoneE164, cleanPin, salt)
             val now = System.currentTimeMillis()
-            val mergedVault = buildVaultJsonString()
+            val mergedVault = buildVaultJsonString(screens)
             val entity = PhoneAccountEntity(
                 phoneE164 = phoneE164,
                 displayName = displayName,
-                pinSalt = salt,
-                pinHash = hash,
+                pinSalt = "",
+                pinHash = "",
                 encryptedVaultJson = cipher.encrypt(mergedVault),
                 createdAtMillis = now,
                 updatedAtMillis = now
@@ -214,7 +234,7 @@ class PhoneAccountRepository(
         _activeProfile.value = null
     }
 
-    private suspend fun buildVaultJsonString(): String {
+    private suspend fun buildVaultJsonString(screens: List<String> = listOf(currentDeviceScreenId())): String {
         val playlists = iptvRepository.getSyncableUrlPlaylists()
         val addons = iptvRepository.getSyncableAddons()
         val vodProgress = iptvRepository.getAllVodWatchProgressOnce()
@@ -274,10 +294,15 @@ class PhoneAccountRepository(
             }
         }
 
+        val screensArr = JSONArray().apply {
+            screens.distinct().forEach { put(it) }
+        }
+
         return JSONObject().apply {
             put("playlists", playlistsArr)
             put("addons", addonsArr)
             put("vodProgress", vodArr)
+            put("screens", screensArr)
         }.toString()
     }
 
@@ -349,14 +374,47 @@ class PhoneAccountRepository(
         return restored
     }
 
+    private fun currentDeviceScreenId(): String {
+        val saved = prefs.getString(KEY_DEVICE_SCREEN_ID, null)
+        if (!saved.isNullOrBlank()) return saved
+        val model = (Build.MODEL ?: "Dispositivo").take(24).replace(":", " ")
+        val generated = "${model}:${UUID.randomUUID().toString().take(8)}"
+        prefs.edit().putString(KEY_DEVICE_SCREEN_ID, generated).apply()
+        return generated
+    }
+
+    private fun mergeScreenIds(existing: List<String>): List<String> {
+        val current = currentDeviceScreenId()
+        val merged = (existing + current).filter { it.isNotBlank() }.distinct()
+        require(merged.size <= PhoneAccountProfile.MAX_SCREENS) {
+            "Este número ya alcanzó el límite de ${PhoneAccountProfile.MAX_SCREENS} pantallas vinculadas."
+        }
+        return merged
+    }
+
+    private fun extractScreensFromVault(vaultJsonStr: String): List<String> {
+        if (vaultJsonStr.isBlank()) return emptyList()
+        val root = runCatching { JSONObject(vaultJsonStr) }.getOrNull() ?: return emptyList()
+        val arr = root.optJSONArray("screens") ?: return emptyList()
+        val list = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val id = arr.optString(i).trim()
+            if (id.isNotBlank()) list.add(id)
+        }
+        return list.distinct()
+    }
+
     private fun PhoneAccountEntity.toProfile(): PhoneAccountProfile {
         var plCount = 0
         var adCount = 0
+        var screenCount = 1
         runCatching {
             val decrypted = cipher.decrypt(encryptedVaultJson)
             val obj = JSONObject(decrypted)
             plCount = obj.optJSONArray("playlists")?.length() ?: 0
             adCount = obj.optJSONArray("addons")?.length() ?: 0
+            val sc = obj.optJSONArray("screens")?.length() ?: 0
+            screenCount = sc.coerceAtLeast(1)
         }
         return PhoneAccountProfile(
             phoneE164 = phoneE164,
@@ -364,11 +422,14 @@ class PhoneAccountRepository(
             createdAtMillis = createdAtMillis,
             updatedAtMillis = updatedAtMillis,
             savedPlaylistsCount = plCount,
-            savedAddonsCount = adCount
+            savedAddonsCount = adCount,
+            linkedScreensCount = screenCount,
+            maxScreensAllowed = PhoneAccountProfile.MAX_SCREENS
         )
     }
 
     companion object {
         private const val KEY_ACTIVE_PHONE = "active_phone_e164"
+        private const val KEY_DEVICE_SCREEN_ID = "device_screen_id"
     }
 }
