@@ -3,7 +3,6 @@ package com.example.ui.screens
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import androidx.activity.compose.BackHandler
-import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -27,19 +26,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -48,9 +52,14 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -79,11 +88,11 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.model.Channel
 import com.example.model.ChannelWithEpg
+import com.example.player.AudioLanguagePreference
 import com.example.player.PlayerUiState
 import com.example.player.VortexPlayerController
 import com.example.ui.components.ChannelListRowCard
@@ -99,12 +108,12 @@ import com.example.ui.theme.ObsidianBlack
 import kotlinx.coroutines.delay
 import java.util.Locale
 
-@OptIn(UnstableApi::class)
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(
     playerController: VortexPlayerController,
     playerState: PlayerUiState,
-    allChannels: List<ChannelWithEpg>,
+    quickSwitcherChannels: List<ChannelWithEpg>,
     isWideLayout: Boolean,
     onBack: () -> Unit,
     onPlayChannel: (Channel) -> Unit,
@@ -114,11 +123,12 @@ fun PlayerScreen(
 ) {
     val activeChannel = playerState.activeChannel
     var controlsVisible by remember { mutableStateOf(true) }
+    var showTracksSheet by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val view = LocalView.current
 
-    LaunchedEffect(controlsVisible, playerState.isPlaying) {
-        if (controlsVisible && playerState.isPlaying && playerState.errorMessage == null) {
+    LaunchedEffect(controlsVisible, playerState.isPlaying, showTracksSheet) {
+        if (controlsVisible && playerState.isPlaying && playerState.errorMessage == null && !showTracksSheet) {
             delay(4_000L)
             controlsVisible = false
         }
@@ -165,7 +175,7 @@ fun PlayerScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Selecciona un canal para reproducir",
+                    text = "Selecciona un canal o película para reproducir",
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -177,7 +187,7 @@ fun PlayerScreen(
         return
     }
 
-    val activeEnriched = allChannels.firstOrNull { it.channel.id == activeChannel.id }
+    val activeEnriched = quickSwitcherChannels.firstOrNull { it.channel.id == activeChannel.id }
         ?: ChannelWithEpg(
             channel = activeChannel,
             currentProgram = playerState.upcomingPrograms.firstOrNull(),
@@ -194,6 +204,7 @@ fun PlayerScreen(
             onBack = { playerController.setFullscreen(false) },
             onToggleFavorite = { onToggleFavorite(activeEnriched.channel) },
             onShowInfo = { onShowChannelInfo(activeEnriched) },
+            onOpenTracks = { showTracksSheet = true },
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
@@ -216,6 +227,7 @@ fun PlayerScreen(
                     onBack = onBack,
                     onToggleFavorite = { onToggleFavorite(activeEnriched.channel) },
                     onShowInfo = { onShowChannelInfo(activeEnriched) },
+                    onOpenTracks = { showTracksSheet = true },
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
@@ -224,6 +236,7 @@ fun PlayerScreen(
                 ChannelMetadataPanel(
                     enriched = activeEnriched,
                     playerState = playerState,
+                    onOpenTracks = { showTracksSheet = true },
                     onToggleFavorite = { onToggleFavorite(activeEnriched.channel) },
                     onShowInfo = { onShowChannelInfo(activeEnriched) }
                 )
@@ -237,7 +250,7 @@ fun PlayerScreen(
                     .padding(top = 12.dp)
             ) {
                 Text(
-                    text = "Canales disponibles (${allChannels.size})",
+                    text = "Acceso rápido (${quickSwitcherChannels.size})",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
@@ -247,7 +260,7 @@ fun PlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(allChannels, key = { it.channel.id }) { item ->
+                    items(quickSwitcherChannels, key = { it.channel.id }) { item ->
                         ChannelListRowCard(
                             item = item,
                             isActive = item.channel.id == activeChannel.id,
@@ -270,6 +283,7 @@ fun PlayerScreen(
                 onBack = onBack,
                 onToggleFavorite = { onToggleFavorite(activeEnriched.channel) },
                 onShowInfo = { onShowChannelInfo(activeEnriched) },
+                onOpenTracks = { showTracksSheet = true },
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
@@ -284,6 +298,7 @@ fun PlayerScreen(
                     ChannelMetadataPanel(
                         enriched = activeEnriched,
                         playerState = playerState,
+                        onOpenTracks = { showTracksSheet = true },
                         onToggleFavorite = { onToggleFavorite(activeEnriched.channel) },
                         onShowInfo = { onShowChannelInfo(activeEnriched) }
                     )
@@ -333,29 +348,39 @@ fun PlayerScreen(
                     }
                 }
 
-                item {
-                    Text(
-                        text = "Cambiar de canal",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+                if (quickSwitcherChannels.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = "Canales rápidos",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
 
-                items(allChannels, key = { it.channel.id }) { item ->
-                    ChannelListRowCard(
-                        item = item,
-                        isActive = item.channel.id == activeChannel.id,
-                        onPlay = { onPlayChannel(item.channel) },
-                        onToggleFavorite = { onToggleFavorite(item.channel) },
-                        onShowInfo = { onShowChannelInfo(item) }
-                    )
+                    items(quickSwitcherChannels, key = { it.channel.id }) { item ->
+                        ChannelListRowCard(
+                            item = item,
+                            isActive = item.channel.id == activeChannel.id,
+                            onPlay = { onPlayChannel(item.channel) },
+                            onToggleFavorite = { onToggleFavorite(item.channel) },
+                            onShowInfo = { onShowChannelInfo(item) }
+                        )
+                    }
                 }
             }
         }
     }
+
+    if (showTracksSheet) {
+        AudioAndSubtitleSheet(
+            playerController = playerController,
+            playerState = playerState,
+            onDismiss = { showTracksSheet = false }
+        )
+    }
 }
 
-@OptIn(UnstableApi::class)
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 private fun VideoStage(
     playerController: VortexPlayerController,
@@ -366,6 +391,7 @@ private fun VideoStage(
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
     onShowInfo: () -> Unit,
+    onOpenTracks: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -411,14 +437,13 @@ private fun VideoStage(
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                ObsidianBlack.copy(alpha = 0.78f),
+                                ObsidianBlack.copy(alpha = 0.80f),
                                 Color.Transparent,
-                                ObsidianBlack.copy(alpha = 0.88f)
+                                ObsidianBlack.copy(alpha = 0.90f)
                             )
                         )
                     )
             ) {
-                // Top Overlay Bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -470,6 +495,18 @@ private fun VideoStage(
                             }
                         }
                     }
+
+                    IconButton(
+                        onClick = onOpenTracks,
+                        modifier = Modifier.testTag("player_audio_subtitles_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ClosedCaption,
+                            contentDescription = "Audio y Subtítulos",
+                            tint = if (playerState.subtitlesEnabled) ElectricBlue else Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                     IconButton(onClick = onShowInfo) {
                         Icon(
                             imageVector = Icons.Filled.Info,
@@ -478,17 +515,18 @@ private fun VideoStage(
                             modifier = Modifier.size(20.dp)
                         )
                     }
-                    IconButton(onClick = onToggleFavorite) {
-                        Icon(
-                            imageVector = if (activeChannel.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                            contentDescription = stringResource(R.string.cd_favorite),
-                            tint = if (activeChannel.isFavorite) CrimsonRed else Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
+                    if (activeChannel.id > 0L) {
+                        IconButton(onClick = onToggleFavorite) {
+                            Icon(
+                                imageVector = if (activeChannel.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                                contentDescription = stringResource(R.string.cd_favorite),
+                                tint = if (activeChannel.isFavorite) CrimsonRed else Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
 
-                // Center Play/Pause, Buffering, or Error state
                 Box(modifier = Modifier.align(Alignment.Center)) {
                     when {
                         playerState.errorMessage != null -> {
@@ -591,7 +629,6 @@ private fun VideoStage(
                     }
                 }
 
-                // Bottom Overlay Controls: Seek/Live + Volume + Aspect + Fullscreen
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -663,7 +700,7 @@ private fun VideoStage(
                                     inactiveTrackColor = Color.White.copy(alpha = 0.3f)
                                 ),
                                 modifier = Modifier
-                                    .width(110.dp)
+                                    .width(96.dp)
                                     .testTag("player_volume_slider")
                             )
                         }
@@ -715,10 +752,187 @@ private fun VideoStage(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AudioAndSubtitleSheet(
+    playerController: VortexPlayerController,
+    playerState: PlayerUiState,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MidnightNavy
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Filled.Language, contentDescription = null, tint = ElectricBlue)
+                Text(
+                    text = "Idioma de Audio",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AudioLanguagePreference.entries.forEach { pref ->
+                    val selected = playerState.preferredAudio == pref
+                    FilterChip(
+                        selected = selected,
+                        onClick = { playerController.selectAudioPreference(pref) },
+                        label = { Text(pref.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ElectricBlue,
+                            selectedLabelColor = ObsidianBlack,
+                            containerColor = ElevatedNavy
+                        )
+                    )
+                }
+            }
+
+            if (playerState.audioTracks.isEmpty()) {
+                Text(
+                    text = "Este flujo usa una única pista de audio predeterminada.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    playerState.audioTracks.forEach { track ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { playerController.selectSpecificAudioTrack(track) },
+                            color = if (track.isSelected) ElectricBlue.copy(alpha = 0.16f) else ElevatedNavy,
+                            border = BorderStroke(1.dp, if (track.isSelected) ElectricBlue else NavyOutline)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = track.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = Color.White,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (track.isSelected) {
+                                    Icon(Icons.Filled.Check, contentDescription = null, tint = ElectricBlue)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = NavyOutline)
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Filled.ClosedCaption, contentDescription = null, tint = ElectricBlue)
+                Text(
+                    text = "Subtítulos",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !playerState.subtitlesEnabled,
+                    onClick = { playerController.setSubtitleLanguage(null) },
+                    label = { Text("Desactivados") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = CrimsonRed,
+                        selectedLabelColor = Color.White,
+                        containerColor = ElevatedNavy
+                    )
+                )
+                FilterChip(
+                    selected = playerState.subtitlesEnabled && playerState.subtitleTracks.any {
+                        it.isSelected && (it.languageCode.startsWith("es", true) || it.label.contains("español", true))
+                    },
+                    onClick = { playerController.setSubtitleLanguage("es") },
+                    label = { Text("Español") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ElectricBlue,
+                        selectedLabelColor = ObsidianBlack,
+                        containerColor = ElevatedNavy
+                    )
+                )
+                FilterChip(
+                    selected = playerState.subtitlesEnabled && playerState.subtitleTracks.any {
+                        it.isSelected && (it.languageCode.startsWith("en", true) || it.label.contains("inglés", true))
+                    },
+                    onClick = { playerController.setSubtitleLanguage("en") },
+                    label = { Text("Inglés") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ElectricBlue,
+                        selectedLabelColor = ObsidianBlack,
+                        containerColor = ElevatedNavy
+                    )
+                )
+            }
+
+            if (playerState.subtitleTracks.isEmpty()) {
+                Text(
+                    text = "No se detectaron pistas de subtítulos integradas en este video.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    playerState.subtitleTracks.forEach { track ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { playerController.selectSpecificSubtitleTrack(track) },
+                            color = if (track.isSelected && playerState.subtitlesEnabled) ElectricBlue.copy(alpha = 0.16f) else ElevatedNavy,
+                            border = BorderStroke(
+                                1.dp,
+                                if (track.isSelected && playerState.subtitlesEnabled) ElectricBlue else NavyOutline
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = track.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = Color.White,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (track.isSelected && playerState.subtitlesEnabled) {
+                                    Icon(Icons.Filled.Check, contentDescription = null, tint = ElectricBlue)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ChannelMetadataPanel(
     enriched: ChannelWithEpg,
     playerState: PlayerUiState,
+    onOpenTracks: () -> Unit,
     onToggleFavorite: () -> Unit,
     onShowInfo: () -> Unit
 ) {
@@ -729,56 +943,102 @@ private fun ChannelMetadataPanel(
         border = BorderStroke(1.dp, NavyOutline),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            ChannelLogoBox(
-                logoUrl = channel.logoUrl,
-                channelName = channel.name,
-                size = 52.dp
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = channel.name,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ChannelLogoBox(
+                    logoUrl = channel.logoUrl,
+                    channelName = channel.name,
+                    size = 52.dp
                 )
-                val desc = enriched.currentProgram?.title
-                    ?: "${channel.category.displayName} • ${channel.rawGroupTitle}"
-                Text(
-                    text = desc,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ElectricBlue,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (playerState.videoWidth > 0) {
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Resolución: ${playerState.videoWidth}×${playerState.videoHeight}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = channel.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val desc = enriched.currentProgram?.title
+                        ?: "${channel.category.displayName} • ${channel.rawGroupTitle}"
+                    Text(
+                        text = desc,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ElectricBlue,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (playerState.videoWidth > 0) {
+                        Text(
+                            text = "Resolución: ${playerState.videoWidth}×${playerState.videoHeight}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                IconButton(onClick = onShowInfo) {
+                    Icon(
+                        imageVector = Icons.Filled.Info,
+                        contentDescription = "Detalles",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
+                if (channel.id > 0L) {
+                    IconButton(onClick = onToggleFavorite) {
+                        Icon(
+                            imageVector = if (channel.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                            contentDescription = stringResource(R.string.cd_favorite),
+                            tint = if (channel.isFavorite) CrimsonRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
             }
-            IconButton(onClick = onShowInfo) {
-                Icon(
-                    imageVector = Icons.Filled.Info,
-                    contentDescription = "Detalles del canal",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-            IconButton(onClick = onToggleFavorite) {
-                Icon(
-                    imageVector = if (channel.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                    contentDescription = stringResource(R.string.cd_favorite),
-                    tint = if (channel.isFavorite) CrimsonRed else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp)
-                )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    onClick = onOpenTracks,
+                    color = MidnightNavy,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Filled.Language, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = "Audio: ${playerState.preferredAudio.label}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = onOpenTracks,
+                    color = MidnightNavy,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (playerState.subtitlesEnabled) ElectricBlue else NavyOutline)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Filled.ClosedCaption, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = if (playerState.subtitlesEnabled) "Subtítulos: Activos" else "Subtítulos: Off",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White
+                        )
+                    }
+                }
             }
         }
     }

@@ -19,6 +19,11 @@ data class WatchHistoryJoined(
     val channel: ChannelEntity?
 )
 
+data class CategoryCountTuple(
+    val category: String,
+    val total: Int
+)
+
 @Dao
 interface PlaylistDao {
     @Query("SELECT * FROM playlists ORDER BY isActive DESC, lastUpdatedMillis DESC")
@@ -44,13 +49,87 @@ interface PlaylistDao {
 interface ChannelDao {
     @Query(
         """
+        SELECT COUNT(*) FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+        """
+    )
+    fun observeActiveChannelCount(): Flow<Int>
+
+    @Query(
+        """
+        SELECT c.category AS category, COUNT(*) AS total FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+        GROUP BY c.category
+        """
+    )
+    fun observeCategoryCounts(): Flow<List<CategoryCountTuple>>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1 AND c.isFeatured = 1
+        ORDER BY c.sortOrder ASC
+        LIMIT :limit
+        """
+    )
+    fun observeFeaturedChannels(limit: Int = 20): Flow<List<ChannelEntity>>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+          AND (:category IS NULL OR c.category = :category)
+        ORDER BY c.sortOrder ASC
+        LIMIT :limit
+        """
+    )
+    fun observeChannelsByCategoryPaged(category: String?, limit: Int): Flow<List<ChannelEntity>>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+          AND c.category IN ('PELICULAS', 'SERIES')
+          AND (:subCategory IS NULL OR c.category = :subCategory)
+          AND (:query = '' OR c.name LIKE '%' || :query || '%' OR c.rawGroupTitle LIKE '%' || :query || '%')
+        ORDER BY c.sortOrder ASC
+        LIMIT :limit
+        """
+    )
+    fun observeMoviesAndSeriesPaged(subCategory: String?, query: String, limit: Int): Flow<List<ChannelEntity>>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+          AND (
+            :query = ''
+            OR c.name LIKE '%' || :query || '%'
+            OR c.rawGroupTitle LIKE '%' || :query || '%'
+            OR c.category LIKE '%' || :query || '%'
+          )
+        ORDER BY c.sortOrder ASC
+        LIMIT :limit
+        """
+    )
+    fun searchActiveChannelsPaged(query: String, limit: Int): Flow<List<ChannelEntity>>
+
+    @Query(
+        """
         SELECT c.* FROM channels c
         INNER JOIN playlists p ON c.playlistId = p.id
         WHERE p.isActive = 1
         ORDER BY c.sortOrder ASC
+        LIMIT :limit
         """
     )
-    fun observeActiveChannels(): Flow<List<ChannelEntity>>
+    fun observeQuickSwitcherChannels(limit: Int = 80): Flow<List<ChannelEntity>>
 
     @Query("SELECT * FROM channels WHERE isFavorite = 1 ORDER BY name ASC")
     fun observeFavoriteChannels(): Flow<List<ChannelEntity>>
@@ -85,13 +164,15 @@ interface ChannelDao {
                 channel
             }
         }
-        insertChannels(merged)
+        merged.chunked(1000).forEach { batch ->
+            insertChannels(batch)
+        }
     }
 }
 
 @Dao
 interface EpgDao {
-    @Query("SELECT * FROM epg_programs WHERE endTimeMillis >= :fromMillis AND startTimeMillis <= :toMillis ORDER BY startTimeMillis ASC")
+    @Query("SELECT * FROM epg_programs WHERE endTimeMillis >= :fromMillis AND startTimeMillis <= :toMillis ORDER BY startTimeMillis ASC LIMIT 3000")
     fun observeProgramsInWindow(fromMillis: Long, toMillis: Long): Flow<List<EpgProgramEntity>>
 
     @Query("SELECT * FROM epg_programs WHERE channelEpgId = :channelEpgId AND endTimeMillis >= :nowMillis ORDER BY startTimeMillis ASC LIMIT 10")
@@ -123,4 +204,25 @@ interface WatchHistoryDao {
 
     @Query("DELETE FROM watch_history")
     suspend fun clearHistory()
+}
+
+@Dao
+interface AddonDao {
+    @Query("SELECT * FROM addons ORDER BY installedAtMillis DESC")
+    fun observeAddons(): Flow<List<AddonEntity>>
+
+    @Query("SELECT * FROM addons WHERE isEnabled = 1 ORDER BY installedAtMillis DESC")
+    suspend fun getEnabledAddons(): List<AddonEntity>
+
+    @Query("SELECT * FROM addons WHERE id = :id")
+    suspend fun getAddonById(id: Long): AddonEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAddon(addon: AddonEntity): Long
+
+    @Query("UPDATE addons SET isEnabled = :enabled WHERE id = :id")
+    suspend fun setAddonEnabled(id: Long, enabled: Boolean)
+
+    @Query("DELETE FROM addons WHERE id = :id")
+    suspend fun deleteAddonById(id: Long)
 }

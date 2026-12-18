@@ -2,6 +2,8 @@ package com.example.data.repository
 
 import android.content.Context
 import android.net.Uri
+import com.example.data.local.AddonDao
+import com.example.data.local.AddonEntity
 import com.example.data.local.ChannelDao
 import com.example.data.local.ChannelEntity
 import com.example.data.local.EpgDao
@@ -11,24 +13,37 @@ import com.example.data.local.PlaylistEntity
 import com.example.data.local.VortexDatabase
 import com.example.data.local.WatchHistoryDao
 import com.example.data.local.WatchHistoryEntity
+import com.example.model.AddonCatalogSpec
+import com.example.model.AddonEpisode
+import com.example.model.AddonMediaItem
+import com.example.model.AddonPlatform
+import com.example.model.AddonStreamOption
+import com.example.model.AddonSubtitleTrack
 import com.example.model.Channel
 import com.example.model.EpgProgram
+import com.example.model.InstalledAddon
 import com.example.model.Playlist
 import com.example.model.PlaylistSourceType
 import com.example.model.StreamCategory
 import com.example.model.WatchHistoryItem
 import com.example.parser.M3uParser
 import com.example.parser.ParsedM3uPlaylist
+import com.example.parser.StremioAddonClient
 import com.example.parser.XmltvEpgParser
 import com.example.security.CredentialCipher
 import com.example.security.KeystoreCredentialCipher
 import com.example.security.UrlCredentialSanitizer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.util.UUID
@@ -37,7 +52,8 @@ import java.util.concurrent.TimeUnit
 data class PlayableStream(
     val channel: Channel,
     val streamUrl: String,
-    val headers: Map<String, String>
+    val headers: Map<String, String>,
+    val externalSubtitles: List<AddonSubtitleTrack> = emptyList()
 )
 
 class IptvRepository(
@@ -54,12 +70,50 @@ class IptvRepository(
     private val channelDao: ChannelDao = database.channelDao()
     private val epgDao: EpgDao = database.epgDao()
     private val historyDao: WatchHistoryDao = database.watchHistoryDao()
+    private val addonDao: AddonDao = database.addonDao()
+    private val addonClient = StremioAddonClient(okHttpClient)
 
     fun observePlaylists(): Flow<List<Playlist>> =
         playlistDao.observePlaylists().map { list -> list.map { it.toDomain() } }
 
-    fun observeActiveChannels(): Flow<List<Channel>> =
-        channelDao.observeActiveChannels().map { list -> list.map { it.toDomain() } }
+    fun observeActiveChannelCount(): Flow<Int> =
+        channelDao.observeActiveChannelCount()
+
+    fun observeCategoryCounts(): Flow<Map<StreamCategory, Int>> =
+        channelDao.observeCategoryCounts().map { tuples ->
+            val map = StreamCategory.entries.associateWith { 0 }.toMutableMap()
+            tuples.forEach { tuple ->
+                map[StreamCategory.fromStorage(tuple.category)] = tuple.total
+            }
+            map
+        }
+
+    fun observeFeaturedChannels(limit: Int = 20): Flow<List<Channel>> =
+        channelDao.observeFeaturedChannels(limit).map { list -> list.map { it.toDomain() } }
+
+    fun observeChannelsByCategoryPaged(category: StreamCategory?, limit: Int): Flow<List<Channel>> =
+        channelDao.observeChannelsByCategoryPaged(category?.name, limit).map { list ->
+            list.map { it.toDomain() }
+        }
+
+    fun observeMoviesAndSeriesPaged(
+        subCategory: StreamCategory?,
+        query: String,
+        limit: Int
+    ): Flow<List<Channel>> =
+        channelDao.observeMoviesAndSeriesPaged(subCategory?.name, query.trim(), limit).map { list ->
+            list.map { it.toDomain() }
+        }
+
+    fun searchActiveChannelsPaged(query: String, limit: Int): Flow<List<Channel>> =
+        channelDao.searchActiveChannelsPaged(query.trim(), limit).map { list ->
+            list.map { it.toDomain() }
+        }
+
+    fun observeQuickSwitcherChannels(limit: Int = 80): Flow<List<Channel>> =
+        channelDao.observeQuickSwitcherChannels(limit).map { list ->
+            list.map { it.toDomain() }
+        }
 
     fun observeFavoriteChannels(): Flow<List<Channel>> =
         channelDao.observeFavoriteChannels().map { list -> list.map { it.toDomain() } }
@@ -76,6 +130,145 @@ class IptvRepository(
                     watchedAtMillis = joined.history.watchedAtMillis,
                     lastPositionMillis = joined.history.lastPositionMillis
                 )
+            }
+        }
+
+    fun observeAddons(): Flow<List<InstalledAddon>> =
+        addonDao.observeAddons().map { list -> list.map { it.toDomain() } }
+
+    suspend fun installAddon(manifestUrlInput: String, platform: AddonPlatform): Result<InstalledAddon> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val parsed = addonClient.fetchManifest(manifestUrlInput)
+                val typesJson = JSONArray(parsed.types).toString()
+                val resourcesJson = JSONArray(parsed.resources).toString()
+                val catalogsArray = JSONArray().apply {
+                    parsed.catalogs.forEach { cat ->
+                        put(
+                            JSONObject().apply {
+                                put("type", cat.type)
+                                put("id", cat.id)
+                                put("name", cat.name)
+                            }
+                        )
+                    }
+                }
+
+                val entity = AddonEntity(
+                    addonId = parsed.addonId,
+                    name = parsed.name,
+                    version = parsed.version,
+                    description = parsed.description,
+                    logoUrl = parsed.logoUrl,
+                    sourceType = platform.name,
+                    encryptedManifestUrl = cipher.encrypt(parsed.normalizedManifestUrl),
+                    maskedManifestUrl = UrlCredentialSanitizer.maskUrlForDisplay(parsed.normalizedManifestUrl),
+                    baseUrl = parsed.baseUrl,
+                    typesJson = typesJson,
+                    resourcesJson = resourcesJson,
+                    catalogsJson = catalogsArray.toString(),
+                    isEnabled = true,
+                    installedAtMillis = System.currentTimeMillis()
+                )
+                val id = addonDao.insertAddon(entity)
+                entity.copy(id = id).toDomain()
+            }
+        }
+
+    suspend fun setAddonEnabled(addonId: Long, enabled: Boolean) = withContext(Dispatchers.IO) {
+        addonDao.setAddonEnabled(addonId, enabled)
+    }
+
+    suspend fun deleteAddon(addonId: Long) = withContext(Dispatchers.IO) {
+        addonDao.deleteAddonById(addonId)
+    }
+
+    suspend fun loadAddonCatalogs(
+        typeFilter: String? = null,
+        searchQuery: String = ""
+    ): Result<List<AddonMediaItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val enabled = addonDao.getEnabledAddons()
+            val catalogAddons = enabled.map { it.toDomain() }.filter { it.catalogs.isNotEmpty() }
+            if (catalogAddons.isEmpty()) return@runCatching emptyList()
+
+            coroutineScope {
+                val jobs = catalogAddons.flatMap { addon ->
+                    val matchingCatalogs = addon.catalogs.filter { spec ->
+                        (typeFilter == null || spec.type.equals(typeFilter, ignoreCase = true)) &&
+                            (spec.type == "movie" || spec.type == "series")
+                    }.take(2)
+                    matchingCatalogs.map { spec ->
+                        async {
+                            val entity = addonDao.getAddonById(addon.id) ?: return@async emptyList()
+                            runCatching {
+                                addonClient.fetchCatalog(
+                                    baseUrl = entity.baseUrl,
+                                    addonName = addon.name,
+                                    addonDbId = addon.id,
+                                    type = spec.type,
+                                    catalogId = spec.id,
+                                    searchQuery = searchQuery
+                                ).take(30)
+                            }.getOrDefault(emptyList())
+                        }
+                    }
+                }
+                jobs.awaitAll().flatten().distinctBy { "${it.type}:${it.id}" }
+            }
+        }
+    }
+
+    suspend fun loadSeriesEpisodes(addonDbId: Long, type: String, mediaId: String): Result<List<AddonEpisode>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val addon = addonDao.getAddonById(addonDbId)
+                    ?: throw IllegalStateException("Addon no encontrado")
+                addonClient.fetchSeriesEpisodes(addon.baseUrl, type, mediaId)
+            }
+        }
+
+    suspend fun loadStreamsForMedia(type: String, mediaId: String): Result<List<AddonStreamOption>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val enabled = addonDao.getEnabledAddons()
+                if (enabled.isEmpty()) {
+                    throw IllegalStateException("No hay addons de Stremio o Nuvio activos.")
+                }
+
+                coroutineScope {
+                    val streamJobs = enabled
+                        .filter { it.resourcesJson.contains("stream", ignoreCase = true) || it.toDomain().resources.isEmpty() }
+                        .map { entity ->
+                            async {
+                                runCatching {
+                                    addonClient.fetchStreams(entity.baseUrl, entity.name, type, mediaId)
+                                }.getOrDefault(emptyList())
+                            }
+                        }
+
+                    val subtitleJobs = enabled
+                        .filter { it.resourcesJson.contains("subtitles", ignoreCase = true) }
+                        .map { entity ->
+                            async {
+                                runCatching {
+                                    addonClient.fetchSubtitles(entity.baseUrl, type, mediaId)
+                                }.getOrDefault(emptyList())
+                            }
+                        }
+
+                    val streams = streamJobs.awaitAll().flatten()
+                    val extraSubs = subtitleJobs.awaitAll().flatten().distinctBy { it.url }
+
+                    if (extraSubs.isEmpty()) {
+                        streams
+                    } else {
+                        streams.map { opt ->
+                            val combined = (opt.externalSubtitles + extraSubs).distinctBy { it.url }
+                            opt.copy(externalSubtitles = combined)
+                        }
+                    }
+                }
             }
         }
 
@@ -513,4 +706,45 @@ class IptvRepository(
         startTimeMillis = startTimeMillis,
         endTimeMillis = endTimeMillis
     )
+
+    private fun AddonEntity.toDomain(): InstalledAddon {
+        val types = runCatching {
+            val arr = JSONArray(typesJson)
+            List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+
+        val resources = runCatching {
+            val arr = JSONArray(resourcesJson)
+            List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+
+        val catalogs = runCatching {
+            val arr = JSONArray(catalogsJson)
+            List(arr.length()) { i ->
+                val obj = arr.optJSONObject(i)
+                if (obj != null) {
+                    AddonCatalogSpec(
+                        type = obj.optString("type"),
+                        id = obj.optString("id"),
+                        name = obj.optString("name")
+                    )
+                } else null
+            }.filterNotNull()
+        }.getOrDefault(emptyList())
+
+        return InstalledAddon(
+            id = id,
+            addonId = addonId,
+            name = name,
+            version = version,
+            description = description,
+            logoUrl = logoUrl,
+            platform = if (sourceType == AddonPlatform.NUVIO.name) AddonPlatform.NUVIO else AddonPlatform.STREMIO,
+            maskedManifestUrl = maskedManifestUrl,
+            types = types,
+            resources = resources,
+            catalogs = catalogs,
+            isEnabled = isEnabled
+        )
+    }
 }

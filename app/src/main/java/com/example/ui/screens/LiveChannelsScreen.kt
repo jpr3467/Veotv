@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -19,6 +21,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -40,6 +43,7 @@ fun LiveChannelsScreen(
     uiState: MainUiState,
     activeChannelId: Long?,
     onSelectCategory: (StreamCategory?) -> Unit,
+    onLoadMore: () -> Unit,
     onPlayChannel: (Channel) -> Unit,
     onToggleFavorite: (Channel) -> Unit,
     onShowChannelInfo: (ChannelWithEpg) -> Unit,
@@ -47,11 +51,7 @@ fun LiveChannelsScreen(
     modifier: Modifier = Modifier
 ) {
     val selectedCategory = uiState.selectedCategory
-    val filteredChannels = if (selectedCategory == null) {
-        uiState.allChannels
-    } else {
-        uiState.allChannels.filter { it.channel.category == selectedCategory }
-    }
+    val displayedChannels = uiState.liveChannels
 
     Column(modifier = modifier.fillMaxSize()) {
         LazyRow(
@@ -62,7 +62,7 @@ fun LiveChannelsScreen(
                 FilterChip(
                     selected = selectedCategory == null,
                     onClick = { onSelectCategory(null) },
-                    label = { Text("Todos (${uiState.allChannels.size})") },
+                    label = { Text("Todos (${uiState.totalChannelCount})") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = ElectricBlue,
                         selectedLabelColor = ObsidianBlack,
@@ -112,7 +112,7 @@ fun LiveChannelsScreen(
             }
         }
 
-        if (uiState.allChannels.isEmpty()) {
+        if (uiState.totalChannelCount == 0) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -144,7 +144,7 @@ fun LiveChannelsScreen(
                     }
                 }
             }
-        } else if (filteredChannels.isEmpty()) {
+        } else if (displayedChannels.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -165,7 +165,7 @@ fun LiveChannelsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                items(filteredChannels, key = { it.channel.id }) { item ->
+                items(displayedChannels, key = { it.channel.id }) { item ->
                     ChannelGridCard(
                         item = item,
                         isActive = item.channel.id == activeChannelId,
@@ -173,6 +173,20 @@ fun LiveChannelsScreen(
                         onToggleFavorite = { onToggleFavorite(item.channel) },
                         onShowInfo = { onShowChannelInfo(item) }
                     )
+                }
+
+                if (uiState.hasMoreLiveChannels) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        OutlinedButton(
+                            onClick = onLoadMore,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            border = BorderStroke(1.dp, ElectricBlue)
+                        ) {
+                            Text("Cargar más canales", color = ElectricBlue)
+                        }
+                    }
                 }
             }
         }

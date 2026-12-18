@@ -92,4 +92,21 @@ class M3uAndSecurityTest {
         assertTrue(utcMillis > 0L)
         assertEquals(utcMillis, noTzMillis)
     }
+
+    @Test
+    fun `normalizes stremio and nuvio addon manifest urls`() {
+        val client = com.example.parser.StremioAddonClient(okhttp3.OkHttpClient())
+        assertEquals(
+            "https://v3-cinemeta.strem.io/manifest.json",
+            client.normalizeManifestUrl("stremio://v3-cinemeta.strem.io/manifest.json")
+        )
+        assertEquals(
+            "https://addon.nuvio.example.com/manifest.json",
+            client.normalizeManifestUrl("nuvio://addon.nuvio.example.com")
+        )
+        assertEquals(
+            "https://addons.example.com/custom/manifest.json",
+            client.normalizeManifestUrl("https://addons.example.com/custom/")
+        )
+    }
 }

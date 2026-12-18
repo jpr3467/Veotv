@@ -6,10 +6,14 @@ import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -18,8 +22,10 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.example.data.repository.PlayableStream
+import com.example.model.AddonSubtitleTrack
 import com.example.model.Channel
 import com.example.model.EpgProgram
 import kotlinx.coroutines.CoroutineScope
@@ -33,7 +39,23 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+data class TrackChoice(
+    val id: String,
+    val label: String,
+    val languageCode: String,
+    val isSelected: Boolean,
+    val mediaTrackGroup: TrackGroup,
+    val trackIndex: Int
+)
+
+enum class AudioLanguagePreference(val label: String, val codes: List<String>) {
+    AUTO("Automático", emptyList()),
+    SPANISH("Español", listOf("es", "spa", "es-419", "es-mx", "es-es", "lat")),
+    ENGLISH("Inglés", listOf("en", "eng", "en-us", "en-gb"))
+}
 
 data class PlayerUiState(
     val activeChannel: Channel? = null,
@@ -49,7 +71,12 @@ data class PlayerUiState(
     val videoHeight: Int = 0,
     val errorMessage: String? = null,
     val isFullscreen: Boolean = false,
-    val upcomingPrograms: List<EpgProgram> = emptyList()
+    val upcomingPrograms: List<EpgProgram> = emptyList(),
+    val audioTracks: List<TrackChoice> = emptyList(),
+    val subtitleTracks: List<TrackChoice> = emptyList(),
+    val subtitlesEnabled: Boolean = false,
+    val preferredAudio: AudioLanguagePreference = AudioLanguagePreference.SPANISH,
+    val externalSubtitlesCount: Int = 0
 )
 
 @OptIn(UnstableApi::class)
@@ -71,12 +98,27 @@ class VortexPlayerController(
     private var lastStream: PlayableStream? = null
     private var progressJob: Job? = null
 
+    private val trackSelector by lazy {
+        DefaultTrackSelector(context).apply {
+            setParameters(
+                buildUponParameters()
+                    .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                    .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                    .setTunnelingEnabled(true)
+                    .setPreferredAudioLanguages("es", "spa", "en", "eng")
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            )
+        }
+    }
+
     val exoPlayer: ExoPlayer by lazy {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(4_000, 30_000, 1_500, 2_500)
+            .setBufferDurationsMs(12_000, 45_000, 1_000, 2_500)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         ExoPlayer.Builder(context)
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -88,7 +130,6 @@ class VortexPlayerController(
             .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
-                // Never auto-play unselected links; playback starts only when user selects a channel
                 playWhenReady = false
                 addListener(playerListener)
             }
@@ -121,6 +162,10 @@ class VortexPlayerController(
             }
         }
 
+        override fun onTracksChanged(tracks: Tracks) {
+            refreshTrackLists(tracks)
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             val friendlyMessage = when (error.errorCode) {
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
@@ -128,10 +173,10 @@ class VortexPlayerController(
                     "No se pudo conectar con la transmisión. Verifica tu conexión a internet."
                 PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
                 PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
-                    "El canal no está disponible o el enlace devolvió un error del servidor."
+                    "El contenido no está disponible o el enlace devolvió un error del servidor."
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
-                    "El formato del flujo M3U8/HLS no es compatible o está dañado."
+                    "El formato del flujo no es compatible o está dañado."
                 PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                 PlaybackException.ERROR_CODE_DECODING_FAILED ->
                     "Error al decodificar el video en este dispositivo."
@@ -156,7 +201,10 @@ class VortexPlayerController(
                 errorMessage = null,
                 currentPositionMs = 0L,
                 durationMs = 0L,
-                upcomingPrograms = epgPrograms
+                upcomingPrograms = epgPrograms,
+                audioTracks = emptyList(),
+                subtitleTracks = emptyList(),
+                externalSubtitlesCount = stream.externalSubtitles.size
             )
         }
 
@@ -172,16 +220,21 @@ class VortexPlayerController(
         val isHls = stream.streamUrl.contains(".m3u8", ignoreCase = true) ||
             stream.streamUrl.contains("m3u8", ignoreCase = true)
 
+        val subtitleConfigs = stream.externalSubtitles.map { sub ->
+            buildSubtitleConfig(sub)
+        }
+
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(uri)
             .setMediaId(stream.channel.id.toString())
+            .setSubtitleConfigurations(subtitleConfigs)
 
         if (isHls) {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
 
         val mediaItem = mediaItemBuilder.build()
-        val mediaSource = if (isHls) {
+        val mediaSource = if (isHls && subtitleConfigs.isEmpty()) {
             HlsMediaSource.Factory(dataSourceFactory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
@@ -192,6 +245,177 @@ class VortexPlayerController(
         exoPlayer.setMediaSource(mediaSource)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+    }
+
+    fun selectAudioPreference(pref: AudioLanguagePreference) {
+        _uiState.update { it.copy(preferredAudio = pref) }
+        val builder = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+
+        if (pref.codes.isNotEmpty()) {
+            builder.setPreferredAudioLanguages(*pref.codes.toTypedArray())
+        } else {
+            builder.setPreferredAudioLanguages()
+        }
+        exoPlayer.trackSelectionParameters = builder.build()
+
+        // Also match an explicit track immediately if one matches the language
+        if (pref.codes.isNotEmpty()) {
+            val matching = _uiState.value.audioTracks.firstOrNull { track ->
+                val lang = track.languageCode.lowercase()
+                val label = track.label.lowercase()
+                pref.codes.any { code -> lang.startsWith(code) } ||
+                    (pref == AudioLanguagePreference.SPANISH && (label.contains("español") || label.contains("spanish") || label.contains("latino") || label.contains("castellano"))) ||
+                    (pref == AudioLanguagePreference.ENGLISH && (label.contains("english") || label.contains("inglés") || label.contains("ingles")))
+            }
+            if (matching != null) {
+                selectSpecificAudioTrack(matching)
+            }
+        }
+    }
+
+    fun selectSpecificAudioTrack(choice: TrackChoice) {
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setOverrideForType(
+                TrackSelectionOverride(choice.mediaTrackGroup, choice.trackIndex)
+            )
+            .build()
+    }
+
+    fun selectSpecificSubtitleTrack(choice: TrackChoice) {
+        _uiState.update { it.copy(subtitlesEnabled = true) }
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(
+                TrackSelectionOverride(choice.mediaTrackGroup, choice.trackIndex)
+            )
+            .build()
+    }
+
+    fun setSubtitleLanguage(langCode: String?) {
+        if (langCode == null) {
+            _uiState.update { it.copy(subtitlesEnabled = false) }
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+            return
+        }
+
+        _uiState.update { it.copy(subtitlesEnabled = true) }
+        val codes = if (langCode == "es") arrayOf("es", "spa", "es-419", "lat") else arrayOf("en", "eng")
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setPreferredTextLanguages(*codes)
+            .build()
+
+        val match = _uiState.value.subtitleTracks.firstOrNull { sub ->
+            val l = sub.languageCode.lowercase()
+            val lbl = sub.label.lowercase()
+            codes.any { l.startsWith(it) } ||
+                (langCode == "es" && (lbl.contains("español") || lbl.contains("spanish") || lbl.contains("latino"))) ||
+                (langCode == "en" && (lbl.contains("english") || lbl.contains("inglés") || lbl.contains("ingles")))
+        }
+        if (match != null) {
+            selectSpecificSubtitleTrack(match)
+        }
+    }
+
+    private fun refreshTrackLists(tracks: Tracks) {
+        val audioList = mutableListOf<TrackChoice>()
+        val subList = mutableListOf<TrackChoice>()
+        var anySubSelected = false
+
+        tracks.groups.forEachIndexed { groupIdx, group ->
+            when (group.type) {
+                C.TRACK_TYPE_AUDIO -> {
+                    for (i in 0 until group.length) {
+                        if (!group.isTrackSupported(i)) continue
+                        val format = group.getTrackFormat(i)
+                        val selected = group.isTrackSelected(i)
+                        audioList.add(
+                            TrackChoice(
+                                id = "a_${groupIdx}_$i",
+                                label = buildTrackLabel(format, "Audio ${audioList.size + 1}"),
+                                languageCode = format.language.orEmpty(),
+                                isSelected = selected,
+                                mediaTrackGroup = group.mediaTrackGroup,
+                                trackIndex = i
+                            )
+                        )
+                    }
+                }
+                C.TRACK_TYPE_TEXT -> {
+                    for (i in 0 until group.length) {
+                        if (!group.isTrackSupported(i)) continue
+                        val format = group.getTrackFormat(i)
+                        val selected = group.isTrackSelected(i)
+                        if (selected) anySubSelected = true
+                        subList.add(
+                            TrackChoice(
+                                id = "t_${groupIdx}_$i",
+                                label = buildTrackLabel(format, "Subtítulo ${subList.size + 1}"),
+                                languageCode = format.language.orEmpty(),
+                                isSelected = selected,
+                                mediaTrackGroup = group.mediaTrackGroup,
+                                trackIndex = i
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        _uiState.update {
+            it.copy(
+                audioTracks = audioList,
+                subtitleTracks = subList,
+                subtitlesEnabled = anySubSelected
+            )
+        }
+    }
+
+    private fun buildTrackLabel(format: Format, fallback: String): String {
+        val lang = format.language?.trim().orEmpty()
+        val langName = when (lang.lowercase()) {
+            "es", "spa", "es-419", "es-mx", "es-es", "lat" -> "Español"
+            "en", "eng", "en-us", "en-gb" -> "Inglés"
+            "pt", "por", "pt-br" -> "Portugués"
+            "fr", "fra", "fre" -> "Francés"
+            "" -> ""
+            else -> Locale.forLanguageTag(lang).getDisplayLanguage(Locale("es"))
+                .replaceFirstChar { c -> c.uppercaseChar() }
+                .ifBlank { lang.uppercase() }
+        }
+        val rawLabel = format.label?.trim().orEmpty()
+        return when {
+            langName.isNotEmpty() && rawLabel.isNotEmpty() && !rawLabel.equals(langName, true) ->
+                "$langName • $rawLabel"
+            langName.isNotEmpty() -> langName
+            rawLabel.isNotEmpty() -> rawLabel
+            else -> fallback
+        }
+    }
+
+    private fun buildSubtitleConfig(sub: AddonSubtitleTrack): MediaItem.SubtitleConfiguration {
+        val lowerUrl = sub.url.lowercase()
+        val mime = when {
+            lowerUrl.contains(".vtt") -> MimeTypes.TEXT_VTT
+            lowerUrl.contains(".ass") || lowerUrl.contains(".ssa") -> MimeTypes.TEXT_SSA
+            else -> MimeTypes.APPLICATION_SUBRIP
+        }
+        return MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+            .setMimeType(mime)
+            .setLanguage(sub.lang)
+            .setLabel(sub.label)
+            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+            .build()
     }
 
     fun retryCurrentStream() {
@@ -252,10 +476,6 @@ class VortexPlayerController(
 
     fun setFullscreen(fullscreen: Boolean) {
         _uiState.update { it.copy(isFullscreen = fullscreen) }
-    }
-
-    fun updateUpcomingPrograms(programs: List<EpgProgram>) {
-        _uiState.update { it.copy(upcomingPrograms = programs) }
     }
 
     fun stopPlayback() {

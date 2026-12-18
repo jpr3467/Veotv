@@ -64,7 +64,7 @@ fun EpgScreen(
     modifier: Modifier = Modifier
 ) {
     val playlistsWithEpg = uiState.playlists.filter { !it.epgUrl.isNullOrBlank() }
-    val channelsWithPrograms = uiState.allChannels.filter { item ->
+    val channelsWithPrograms = uiState.liveChannels.filter { item ->
         val key = item.channel.tvgId.ifBlank { item.channel.tvgName.ifBlank { item.channel.name } }.lowercase()
         uiState.epgProgramsByChannel[key]?.isNotEmpty() == true
     }
@@ -111,7 +111,7 @@ fun EpgScreen(
                         modifier = Modifier.size(48.dp)
                     )
                     Text(
-                        text = if (uiState.allChannels.isEmpty()) {
+                        text = if (uiState.totalChannelCount == 0) {
                             "Guía EPG sin datos"
                         } else {
                             "No se encontró guía EPG compatible"

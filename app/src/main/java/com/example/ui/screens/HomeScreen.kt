@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.ChildCare
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
@@ -80,21 +81,25 @@ fun HomeScreen(
     onToggleFavorite: (Channel) -> Unit,
     onShowChannelInfo: (ChannelWithEpg) -> Unit,
     onOpenCategory: (StreamCategory) -> Unit,
+    onOpenMoviesAndSeries: () -> Unit,
     onOpenPlaylists: () -> Unit,
     onQuickImportFile: () -> Unit,
     onOpenHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val moviesSeriesCount = (uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0) +
+        (uiState.categoryCounts[StreamCategory.SERIES] ?: 0)
+
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp)
+        verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
         item {
             HeroShowcaseBanner(
-                hasChannels = uiState.allChannels.isNotEmpty(),
+                hasChannels = uiState.totalChannelCount > 0,
                 featuredChannel = uiState.featuredChannels.firstOrNull(),
-                totalChannels = uiState.allChannels.size,
+                totalChannels = uiState.totalChannelCount,
                 totalPlaylists = uiState.playlists.size,
                 onPlayFeatured = { ch -> onPlayChannel(ch) },
                 onImportPlaylist = onOpenPlaylists,
@@ -102,7 +107,16 @@ fun HomeScreen(
             )
         }
 
-        if (uiState.allChannels.isEmpty()) {
+        // Quick-access banner for Películas y Series + Addons Stremio / Nuvio
+        item {
+            MoviesSeriesQuickCard(
+                vodCount = moviesSeriesCount,
+                addonCount = uiState.addons.size,
+                onClick = onOpenMoviesAndSeries
+            )
+        }
+
+        if (uiState.totalChannelCount == 0 && uiState.addonCatalogItems.isEmpty()) {
             item {
                 EmptyLibraryOnboardingCard(
                     onImportUrl = onOpenPlaylists,
@@ -152,7 +166,13 @@ fun HomeScreen(
                         CategoryHighlightTile(
                             category = category,
                             count = count,
-                            onClick = { onOpenCategory(category) }
+                            onClick = {
+                                if (category == StreamCategory.PELICULAS || category == StreamCategory.SERIES) {
+                                    onOpenMoviesAndSeries()
+                                } else {
+                                    onOpenCategory(category)
+                                }
+                            }
                         )
                     }
                 }
@@ -207,6 +227,74 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MoviesSeriesQuickCard(
+    vodCount: Int,
+    addonCount: Int,
+    onClick: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+            .testTag("home_movies_series_card"),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = ElevatedNavy),
+        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        Brush.linearGradient(listOf(ElectricBlue, CrimsonRed))
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Movie,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Películas y Series",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (addonCount > 0) {
+                        "$vodCount títulos en listas • $addonCount addons Stremio/Nuvio"
+                    } else {
+                        "$vodCount títulos • Agrega addons de Stremio y Nuvio"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                contentDescription = null,
+                tint = ElectricBlue
+            )
         }
     }
 }
@@ -620,5 +708,5 @@ fun categoryIcon(category: StreamCategory): ImageVector = when (category) {
     StreamCategory.SERIES -> Icons.Filled.LiveTv
     StreamCategory.INFANTILES -> Icons.Filled.ChildCare
     StreamCategory.MUSICA -> Icons.Filled.MusicNote
-    StreamCategory.OTROS -> Icons.Filled.Tv
+    StreamCategory.OTROS -> Icons.Filled.Extension
 }

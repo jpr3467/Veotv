@@ -57,7 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
 import com.example.model.Channel
@@ -101,26 +101,20 @@ fun ChannelLogoBox(
             .border(1.dp, NavyOutline, RoundedCornerShape(14.dp)),
         contentAlignment = Alignment.Center
     ) {
+        ChannelInitialFallback(initials = initials)
         if (logoUrl.isNotBlank()) {
-            SubcomposeAsyncImage(
+            AsyncImage(
                 model = ImageRequest.Builder(LocalContext.current)
                     .data(logoUrl)
-                    .crossfade(true)
+                    .size(160)
+                    .crossfade(false)
                     .build(),
                 contentDescription = stringResource(R.string.cd_channel_logo),
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(6.dp),
-                error = {
-                    ChannelInitialFallback(initials = initials)
-                },
-                loading = {
-                    ChannelInitialFallback(initials = initials)
-                }
+                    .padding(6.dp)
             )
-        } else {
-            ChannelInitialFallback(initials = initials)
         }
     }
 }

@@ -35,7 +35,9 @@ data class PlaylistEntity(
         Index(value = ["playlistId"]),
         Index(value = ["category"]),
         Index(value = ["isFavorite"]),
-        Index(value = ["tvgId"])
+        Index(value = ["tvgId"]),
+        Index(value = ["name"]),
+        Index(value = ["isFeatured"])
     ]
 )
 data class ChannelEntity(
@@ -100,4 +102,23 @@ data class WatchHistoryEntity(
     val playlistId: Long,
     val watchedAtMillis: Long,
     val lastPositionMillis: Long = 0L
+)
+
+@Entity(tableName = "addons")
+data class AddonEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val addonId: String,
+    val name: String,
+    val version: String,
+    val description: String,
+    val logoUrl: String,
+    val sourceType: String, // "STREMIO" or "NUVIO"
+    val encryptedManifestUrl: String,
+    val maskedManifestUrl: String,
+    val baseUrl: String,
+    val typesJson: String,
+    val resourcesJson: String,
+    val catalogsJson: String,
+    val isEnabled: Boolean = true,
+    val installedAtMillis: Long = System.currentTimeMillis()
 )

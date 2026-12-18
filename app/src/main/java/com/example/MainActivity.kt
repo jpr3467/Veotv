@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -38,6 +37,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -88,6 +88,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.model.StreamCategory
 import com.example.ui.AppDestination
 import com.example.ui.MainViewModel
 import com.example.ui.components.ChannelInfoBottomSheet
@@ -97,6 +98,7 @@ import com.example.ui.screens.FavoritesScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LiveChannelsScreen
+import com.example.ui.screens.MoviesAndSeriesScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.PlaylistsScreen
 import com.example.ui.screens.SearchScreen
@@ -185,6 +187,7 @@ fun VortexTvApp(
         listOf(
             NavDrawerMenuItem(AppDestination.HOME, Icons.Filled.Home, "nav_home"),
             NavDrawerMenuItem(AppDestination.LIVE_CHANNELS, Icons.Filled.LiveTv, "nav_live"),
+            NavDrawerMenuItem(AppDestination.MOVIES_SERIES, Icons.Filled.Movie, "nav_movies_series"),
             NavDrawerMenuItem(AppDestination.EPG, Icons.Filled.CalendarMonth, "nav_epg"),
             NavDrawerMenuItem(AppDestination.FAVORITES, Icons.Filled.Favorite, "nav_favorites"),
             NavDrawerMenuItem(AppDestination.PLAYLISTS, Icons.Filled.PlaylistPlay, "nav_playlists"),
@@ -203,6 +206,8 @@ fun VortexTvApp(
 
     val isPlayerFullscreen = currentRoute == AppDestination.PLAYER.route && playerState.isFullscreen
     val currentTitle = AppDestination.entries.firstOrNull { it.route == currentRoute }?.label ?: "VortexTV"
+    val moviesSeriesTotal = (uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0) +
+        (uiState.categoryCounts[StreamCategory.SERIES] ?: 0)
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -239,7 +244,7 @@ fun VortexTvApp(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "IPTV M3U & HLS",
+                                text = "IPTV M3U & Addons",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ElectricBlue
                             )
@@ -269,8 +274,15 @@ fun VortexTvApp(
                             },
                             badge = {
                                 when (item.destination) {
-                                    AppDestination.LIVE_CHANNELS -> if (uiState.allChannels.isNotEmpty()) {
-                                        Text("${uiState.allChannels.size}", style = MaterialTheme.typography.labelSmall)
+                                    AppDestination.LIVE_CHANNELS -> if (uiState.totalChannelCount > 0) {
+                                        Text("${uiState.totalChannelCount}", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    AppDestination.MOVIES_SERIES -> if (moviesSeriesTotal > 0 || uiState.addons.isNotEmpty()) {
+                                        Text(
+                                            text = if (moviesSeriesTotal > 0) "$moviesSeriesTotal" else "${uiState.addons.size} addons",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ElectricBlue
+                                        )
                                     }
                                     AppDestination.FAVORITES -> if (uiState.favoriteChannels.isNotEmpty()) {
                                         Text("${uiState.favoriteChannels.size}", style = MaterialTheme.typography.labelSmall, color = CrimsonRed)
@@ -424,6 +436,7 @@ fun VortexTvApp(
                                 viewModel.selectCategory(category)
                                 navigateTo(AppDestination.LIVE_CHANNELS)
                             },
+                            onOpenMoviesAndSeries = { navigateTo(AppDestination.MOVIES_SERIES) },
                             onOpenPlaylists = { navigateTo(AppDestination.PLAYLISTS) },
                             onQuickImportFile = {
                                 pendingFileCallback = null
@@ -446,6 +459,7 @@ fun VortexTvApp(
                             uiState = uiState,
                             activeChannelId = playerState.activeChannel?.id,
                             onSelectCategory = viewModel::selectCategory,
+                            onLoadMore = viewModel::loadMoreLiveChannels,
                             onPlayChannel = { channel ->
                                 viewModel.playChannel(channel) {
                                     navigateTo(AppDestination.PLAYER)
@@ -454,6 +468,35 @@ fun VortexTvApp(
                             onToggleFavorite = viewModel::toggleFavorite,
                             onShowChannelInfo = viewModel::showChannelInfo,
                             onOpenPlaylists = { navigateTo(AppDestination.PLAYLISTS) }
+                        )
+                    }
+
+                    composable(AppDestination.MOVIES_SERIES.route) {
+                        MoviesAndSeriesScreen(
+                            uiState = uiState,
+                            activeChannelId = playerState.activeChannel?.id,
+                            onSelectFilter = viewModel::selectMoviesSeriesFilter,
+                            onQueryChange = viewModel::updateMoviesSeriesQuery,
+                            onLoadMoreVod = viewModel::loadMoreMoviesSeries,
+                            onPlayChannel = { channel ->
+                                viewModel.playChannel(channel) {
+                                    navigateTo(AppDestination.PLAYER)
+                                }
+                            },
+                            onToggleFavorite = viewModel::toggleFavorite,
+                            onShowChannelInfo = viewModel::showChannelInfo,
+                            onInstallAddon = viewModel::installAddon,
+                            onToggleAddonEnabled = viewModel::toggleAddonEnabled,
+                            onDeleteAddon = viewModel::deleteAddon,
+                            onRefreshAddons = { viewModel.refreshAddonCatalogs() },
+                            onOpenAddonMedia = viewModel::openAddonMedia,
+                            onSelectEpisode = viewModel::loadEpisodeStreams,
+                            onPlayAddonStream = { media, stream ->
+                                viewModel.playAddonStream(media, stream) {
+                                    navigateTo(AppDestination.PLAYER)
+                                }
+                            },
+                            onDismissAddonSelection = viewModel::dismissAddonSelection
                         )
                     }
 
@@ -527,6 +570,7 @@ fun VortexTvApp(
                             uiState = uiState,
                             activeChannelId = playerState.activeChannel?.id,
                             onQueryChange = viewModel::updateSearchQuery,
+                            onLoadMore = viewModel::loadMoreSearchResults,
                             onPlayChannel = { channel ->
                                 viewModel.playChannel(channel) {
                                     navigateTo(AppDestination.PLAYER)
@@ -541,7 +585,7 @@ fun VortexTvApp(
                         PlayerScreen(
                             playerController = viewModel.playerController,
                             playerState = playerState,
-                            allChannels = uiState.allChannels,
+                            quickSwitcherChannels = uiState.quickSwitcherChannels,
                             isWideLayout = isWideLayout,
                             onBack = { navController.popBackStack() },
                             onPlayChannel = { channel ->

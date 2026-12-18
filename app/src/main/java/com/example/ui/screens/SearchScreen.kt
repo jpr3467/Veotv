@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -40,6 +42,7 @@ fun SearchScreen(
     uiState: MainUiState,
     activeChannelId: Long?,
     onQueryChange: (String) -> Unit,
+    onLoadMore: () -> Unit,
     onPlayChannel: (Channel) -> Unit,
     onToggleFavorite: (Channel) -> Unit,
     onShowChannelInfo: (ChannelWithEpg) -> Unit,
@@ -50,7 +53,7 @@ fun SearchScreen(
             value = uiState.searchQuery,
             onValueChange = onQueryChange,
             placeholder = {
-                Text("Buscar canal, categoría, grupo o programa...")
+                Text("Buscar canal, categoría o grupo...")
             },
             leadingIcon = {
                 Icon(
@@ -84,7 +87,7 @@ fun SearchScreen(
                 .testTag("search_channels_input")
         )
 
-        if (uiState.allChannels.isEmpty()) {
+        if (uiState.totalChannelCount == 0) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -112,7 +115,7 @@ fun SearchScreen(
             }
         } else {
             Text(
-                text = "${uiState.searchResults.size} resultados",
+                text = "Mostrando ${uiState.searchResults.size} resultados",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
@@ -130,6 +133,20 @@ fun SearchScreen(
                         onToggleFavorite = { onToggleFavorite(item.channel) },
                         onShowInfo = { onShowChannelInfo(item) }
                     )
+                }
+
+                if (uiState.hasMoreSearchResults) {
+                    item {
+                        OutlinedButton(
+                            onClick = onLoadMore,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            border = BorderStroke(1.dp, ElectricBlue)
+                        ) {
+                            Text("Cargar más resultados", color = ElectricBlue)
+                        }
+                    }
                 }
             }
         }
