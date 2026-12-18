@@ -72,12 +72,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -105,6 +108,7 @@ import com.example.model.ChannelWithEpg
 import com.example.model.VodSourceOption
 import com.example.player.AudioLanguagePreference
 import com.example.player.PlaybackProfileSelector
+import com.example.ui.components.tvFocusOutline
 import com.example.player.PlayerUiState
 import com.example.player.VortexPlayerController
 import com.example.ui.components.ChannelListRowCard
@@ -137,18 +141,22 @@ fun PlayerScreen(
 ) {
     val activeChannel = playerState.activeChannel
     var controlsVisible by remember { mutableStateOf(true) }
+    var interactionTick by remember { mutableIntStateOf(0) }
     var showTracksSheet by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val view = LocalView.current
+    val isTv = playerController.isTvDevice
 
-    LaunchedEffect(controlsVisible, playerState.isPlaying, showTracksSheet) {
+    val bumpInteraction: () -> Unit = remember { { interactionTick++ } }
+
+    LaunchedEffect(controlsVisible, playerState.isPlaying, showTracksSheet, interactionTick) {
         if (controlsVisible && playerState.isPlaying && playerState.errorMessage == null && !showTracksSheet) {
-            delay(4_000L)
+            delay(if (isTv) 7_000L else 4_000L)
             controlsVisible = false
         }
     }
 
-    DisposableEffect(playerState.isFullscreen) {
+    DisposableEffect(playerState.isFullscreen, isTv) {
         val activity = context.findActivity()
         if (activity != null) {
             runCatching {
@@ -157,10 +165,14 @@ fun PlayerScreen(
                 controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 if (playerState.isFullscreen) {
                     controller.hide(WindowInsetsCompat.Type.systemBars())
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    if (!isTv) {
+                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
                 } else {
                     controller.show(WindowInsetsCompat.Type.systemBars())
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    if (!isTv) {
+                        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
                 }
             }
         }
@@ -169,7 +181,9 @@ fun PlayerScreen(
             if (act != null) {
                 runCatching {
                     WindowCompat.getInsetsController(act.window, view).show(WindowInsetsCompat.Type.systemBars())
-                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    if (!isTv) {
+                        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
                 }
             }
         }
@@ -212,7 +226,11 @@ fun PlayerScreen(
             activeChannel = activeChannel,
             isWideLayout = isWideLayout,
             controlsVisible = controlsVisible,
-            onToggleControls = { controlsVisible = !controlsVisible },
+            onToggleControls = {
+                bumpInteraction()
+                controlsVisible = !controlsVisible
+            },
+            onUserInteraction = bumpInteraction,
             onBack = onBack,
             onToggleFavorite = onToggleFavorite,
             onOpenTracks = { showTracksSheet = true },
@@ -243,7 +261,11 @@ fun PlayerScreen(
             playerState = playerState,
             activeChannel = activeChannel,
             controlsVisible = controlsVisible,
-            onToggleControls = { controlsVisible = !controlsVisible },
+            onToggleControls = {
+                bumpInteraction()
+                controlsVisible = !controlsVisible
+            },
+            onUserInteraction = bumpInteraction,
             onBack = { playerController.setFullscreen(false) },
             onToggleFavorite = { onToggleFavorite(activeEnriched.channel) },
             onShowInfo = { onShowChannelInfo(activeEnriched) },
@@ -266,7 +288,11 @@ fun PlayerScreen(
                     playerState = playerState,
                     activeChannel = activeChannel,
                     controlsVisible = controlsVisible,
-                    onToggleControls = { controlsVisible = !controlsVisible },
+                    onToggleControls = {
+                        bumpInteraction()
+                        controlsVisible = !controlsVisible
+                    },
+                    onUserInteraction = bumpInteraction,
                     onBack = onBack,
                     onToggleFavorite = { onToggleFavorite(activeEnriched.channel) },
                     onShowInfo = { onShowChannelInfo(activeEnriched) },
@@ -325,7 +351,11 @@ fun PlayerScreen(
                 playerState = playerState,
                 activeChannel = activeChannel,
                 controlsVisible = controlsVisible,
-                onToggleControls = { controlsVisible = !controlsVisible },
+                onToggleControls = {
+                    bumpInteraction()
+                    controlsVisible = !controlsVisible
+                },
+                onUserInteraction = bumpInteraction,
                 onBack = onBack,
                 onToggleFavorite = { onToggleFavorite(activeEnriched.channel) },
                 onShowInfo = { onShowChannelInfo(activeEnriched) },
@@ -440,18 +470,27 @@ private fun VideoStage(
     activeChannel: Channel,
     controlsVisible: Boolean,
     onToggleControls: () -> Unit,
+    onUserInteraction: () -> Unit = {},
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
     onShowInfo: () -> Unit,
     onOpenTracks: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val fullscreenFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(controlsVisible, playerState.isFullscreen) {
+        if (controlsVisible && playerController.isTvDevice && !playerState.isFullscreen) {
+            runCatching { fullscreenFocusRequester.requestFocus() }
+        }
+    }
+
     Box(
         modifier = modifier
             .background(Color.Black)
             .focusable()
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                onUserInteraction()
                 when (event.key) {
                     Key.MediaPlayPause -> {
                         playerController.togglePlayPause()
@@ -477,7 +516,7 @@ private fun VideoStage(
                             true
                         } else false
                     }
-                    Key.DirectionCenter, Key.Enter -> {
+                    Key.DirectionCenter, Key.Enter, Key.DirectionUp, Key.DirectionDown -> {
                         if (!controlsVisible) {
                             onToggleControls()
                             true
@@ -836,28 +875,74 @@ private fun VideoStage(
                                     )
                                 }
                             }
-                            IconButton(onClick = { playerController.cycleResizeMode() }) {
-                                Icon(
-                                    imageVector = Icons.Filled.AspectRatio,
-                                    contentDescription = "Cambiar relación de aspecto",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = { playerController.setFullscreen(!playerState.isFullscreen) },
-                                modifier = Modifier.testTag("player_fullscreen_button")
+                            val resizeLabel = PlaybackProfileSelector.formatResizeModeLabel(playerState.resizeMode)
+                            Surface(
+                                onClick = {
+                                    onUserInteraction()
+                                    playerController.cycleResizeMode()
+                                },
+                                color = ElevatedNavy.copy(alpha = 0.88f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, NavyOutline),
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .tvFocusOutline(RoundedCornerShape(8.dp))
+                                    .testTag("player_resize_mode_button")
                             ) {
-                                Icon(
-                                    imageVector = if (playerState.isFullscreen) {
-                                        Icons.Filled.FullscreenExit
-                                    } else {
-                                        Icons.Filled.Fullscreen
-                                    },
-                                    contentDescription = stringResource(R.string.cd_fullscreen),
-                                    tint = Color.White,
-                                    modifier = Modifier.size(24.dp)
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AspectRatio,
+                                        contentDescription = "Cambiar relación de aspecto",
+                                        tint = ElectricBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = resizeLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = {
+                                    onUserInteraction()
+                                    playerController.setFullscreen(!playerState.isFullscreen)
+                                },
+                                color = if (playerState.isFullscreen) ElevatedNavy.copy(alpha = 0.9f) else ElectricBlue,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, if (playerState.isFullscreen) ElectricBlue.copy(alpha = 0.6f) else ElectricBlue),
+                                modifier = Modifier
+                                    .focusRequester(fullscreenFocusRequester)
+                                    .tvFocusOutline(RoundedCornerShape(8.dp))
+                                    .testTag("player_fullscreen_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (playerState.isFullscreen) {
+                                            Icons.Filled.FullscreenExit
+                                        } else {
+                                            Icons.Filled.Fullscreen
+                                        },
+                                        contentDescription = stringResource(R.string.cd_fullscreen),
+                                        tint = if (playerState.isFullscreen) ElectricBlue else ObsidianBlack,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = if (playerState.isFullscreen) "Salir" else "Pantalla completa",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (playerState.isFullscreen) Color.White else ObsidianBlack,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                     }

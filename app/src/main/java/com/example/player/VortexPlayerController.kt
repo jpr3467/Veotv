@@ -247,6 +247,12 @@ object PlaybackProfileSelector {
             else -> "${width}w"
         }
     }
+
+    fun formatResizeModeLabel(resizeMode: Int): String = when (resizeMode) {
+        AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Llenar"
+        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
+        else -> "Ajustar"
+    }
 }
 
 @OptIn(UnstableApi::class)
@@ -270,7 +276,7 @@ class VortexPlayerController(
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-    private val isTvDevice: Boolean =
+    val isTvDevice: Boolean =
         (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)
             ?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
 
@@ -615,7 +621,8 @@ class VortexPlayerController(
                 upcomingPrograms = if (vodMode) emptyList() else epgPrograms,
                 audioTracks = emptyList(),
                 subtitleTracks = emptyList(),
-                externalSubtitlesCount = stream.externalSubtitles.size
+                externalSubtitlesCount = stream.externalSubtitles.size,
+                isFullscreen = if (isTvDevice) true else it.isFullscreen
             )
         }
 

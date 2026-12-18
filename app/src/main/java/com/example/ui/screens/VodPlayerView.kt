@@ -66,6 +66,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +74,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -120,6 +123,7 @@ fun VodPlayerView(
     isWideLayout: Boolean,
     controlsVisible: Boolean,
     onToggleControls: () -> Unit,
+    onUserInteraction: () -> Unit = {},
     onBack: () -> Unit,
     onToggleFavorite: (Channel) -> Unit,
     onOpenTracks: () -> Unit,
@@ -144,6 +148,7 @@ fun VodPlayerView(
             prevEpisode = prevEpisode,
             nextEpisode = nextEpisode,
             onToggleControls = onToggleControls,
+            onUserInteraction = onUserInteraction,
             onBack = { playerController.setFullscreen(false) },
             onOpenTracks = onOpenTracks,
             onOpenSources = { showSourcesSheet = true },
@@ -169,6 +174,7 @@ fun VodPlayerView(
                     prevEpisode = prevEpisode,
                     nextEpisode = nextEpisode,
                     onToggleControls = onToggleControls,
+                    onUserInteraction = onUserInteraction,
                     onBack = onBack,
                     onOpenTracks = onOpenTracks,
                     onOpenSources = { showSourcesSheet = true },
@@ -208,6 +214,7 @@ fun VodPlayerView(
                 prevEpisode = prevEpisode,
                 nextEpisode = nextEpisode,
                 onToggleControls = onToggleControls,
+                onUserInteraction = onUserInteraction,
                 onBack = onBack,
                 onOpenTracks = onOpenTracks,
                 onOpenSources = { showSourcesSheet = true },
@@ -340,18 +347,27 @@ private fun CinemaVideoStage(
     prevEpisode: AddonEpisode?,
     nextEpisode: AddonEpisode?,
     onToggleControls: () -> Unit,
+    onUserInteraction: () -> Unit = {},
     onBack: () -> Unit,
     onOpenTracks: () -> Unit,
     onOpenSources: () -> Unit,
     onSelectEpisode: (AddonEpisode) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val fullscreenFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(controlsVisible, playerState.isFullscreen) {
+        if (controlsVisible && playerController.isTvDevice && !playerState.isFullscreen) {
+            runCatching { fullscreenFocusRequester.requestFocus() }
+        }
+    }
+
     Box(
         modifier = modifier
             .background(Color.Black)
             .focusable()
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                onUserInteraction()
                 when (event.key) {
                     Key.MediaPlayPause -> {
                         playerController.togglePlayPause()
@@ -373,7 +389,7 @@ private fun CinemaVideoStage(
                         playerController.seekTo(playerState.currentPositionMs + 10_000L)
                         true
                     }
-                    Key.DirectionCenter, Key.Enter -> {
+                    Key.DirectionCenter, Key.Enter, Key.DirectionUp, Key.DirectionDown -> {
                         if (!controlsVisible) {
                             onToggleControls()
                             true
@@ -783,21 +799,70 @@ private fun CinemaVideoStage(
                                     )
                                 }
                             }
-                            IconButton(onClick = { playerController.cycleResizeMode() }) {
-                                Icon(
-                                    imageVector = Icons.Filled.AspectRatio,
-                                    contentDescription = "Relación de aspecto",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                            val resizeLabel = PlaybackProfileSelector.formatResizeModeLabel(playerState.resizeMode)
+                            Surface(
+                                onClick = {
+                                    onUserInteraction()
+                                    playerController.cycleResizeMode()
+                                },
+                                color = ElevatedNavy.copy(alpha = 0.88f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, NavyOutline),
+                                modifier = Modifier
+                                    .padding(horizontal = 6.dp)
+                                    .tvFocusOutline(RoundedCornerShape(8.dp))
+                                    .testTag("vod_player_resize_mode_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AspectRatio,
+                                        contentDescription = "Relación de aspecto",
+                                        tint = ElectricBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = resizeLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
-                            IconButton(onClick = { playerController.setFullscreen(!playerState.isFullscreen) }) {
-                                Icon(
-                                    imageVector = if (playerState.isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
-                                    contentDescription = stringResource(R.string.cd_fullscreen),
-                                    tint = Color.White,
-                                    modifier = Modifier.size(24.dp)
-                                )
+                            Surface(
+                                onClick = {
+                                    onUserInteraction()
+                                    playerController.setFullscreen(!playerState.isFullscreen)
+                                },
+                                color = if (playerState.isFullscreen) ElevatedNavy.copy(alpha = 0.9f) else ElectricBlue,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, ElectricBlue.copy(alpha = if (playerState.isFullscreen) 0.6f else 1f)),
+                                modifier = Modifier
+                                    .focusRequester(fullscreenFocusRequester)
+                                    .tvFocusOutline(RoundedCornerShape(8.dp))
+                                    .testTag("vod_player_fullscreen_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (playerState.isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
+                                        contentDescription = stringResource(R.string.cd_fullscreen),
+                                        tint = if (playerState.isFullscreen) ElectricBlue else ObsidianBlack,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = if (playerState.isFullscreen) "Salir" else "Pantalla completa",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (playerState.isFullscreen) Color.White else ObsidianBlack,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                     }
