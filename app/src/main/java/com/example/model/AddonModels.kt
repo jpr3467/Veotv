@@ -8,7 +8,9 @@ enum class AddonPlatform(val displayName: String) {
 data class AddonCatalogSpec(
     val type: String,
     val id: String,
-    val name: String
+    val name: String,
+    val supportsSearch: Boolean = false,
+    val genres: List<String> = emptyList()
 )
 
 data class InstalledAddon(
@@ -35,7 +37,17 @@ data class AddonMediaItem(
     val releaseInfo: String,
     val description: String,
     val addonName: String,
-    val addonDbId: Long
+    val addonDbId: Long,
+    val genres: List<String> = emptyList(),
+    val catalogTag: String = ""
+)
+
+data class EditorialCarousel(
+    val key: String,
+    val title: String,
+    val subtitle: String,
+    val addonItems: List<AddonMediaItem> = emptyList(),
+    val vodChannels: List<ChannelWithEpg> = emptyList()
 )
 
 data class AddonEpisode(

@@ -1,0 +1,122 @@
+{
+  "entities": {
+    "CloudPlaylist": {
+      "title": "CloudPlaylist",
+      "description": "User-saved M3U/M3U8 playlist configuration synced privately across devices",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the M3U playlist"
+        },
+        "sourceUrl": {
+          "type": "string",
+          "description": "Playlist HTTP/HTTPS URL"
+        },
+        "epgUrl": {
+          "type": "string",
+          "description": "Optional XMLTV EPG URL"
+        },
+        "userAgent": {
+          "type": "string",
+          "description": "Optional HTTP User-Agent header"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether playlist is active in library"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when saved to cloud"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated"
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "sourceUrl",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudAddon": {
+      "title": "CloudAddon",
+      "description": "User-installed Stremio or Nuvio addon manifest synced privately across devices",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "addonId": {
+          "type": "string",
+          "description": "Addon manifest identifier"
+        },
+        "name": {
+          "type": "string",
+          "description": "Addon display name"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "STREMIO",
+            "NUVIO"
+          ],
+          "description": "Addon platform type"
+        },
+        "manifestUrl": {
+          "type": "string",
+          "description": "Normalized HTTP/HTTPS manifest.json URL"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the addon is enabled"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when saved to cloud"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated"
+        }
+      },
+      "required": [
+        "userId",
+        "addonId",
+        "name",
+        "platform",
+        "manifestUrl",
+        "enabled",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": {
+        "$ref": "#/entities/CloudPlaylist"
+      },
+      "description": "Private M3U playlists owned by a signed-in user"
+    },
+    "/users/{userId}/addons/{addonId}": {
+      "schema": {
+        "$ref": "#/entities/CloudAddon"
+      },
+      "description": "Private Stremio/Nuvio addons owned by a signed-in user"
+    }
+  }
+}

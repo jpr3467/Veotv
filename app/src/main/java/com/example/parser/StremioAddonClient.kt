@@ -138,8 +138,51 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
                 val type = catObj.optString("type").trim()
                 val id = catObj.optString("id").trim()
                 val catName = catObj.optString("name", id).trim()
+
+                var supportsSearch = false
+                val genreOptions = mutableListOf<String>()
+
+                catObj.optJSONArray("extra")?.let { extraArr ->
+                    for (j in 0 until extraArr.length()) {
+                        val extraObj = extraArr.optJSONObject(j) ?: continue
+                        val extraName = extraObj.optString("name")
+                        if (extraName.equals("search", ignoreCase = true)) {
+                            supportsSearch = true
+                        }
+                        if (extraName.equals("genre", ignoreCase = true)) {
+                            extraObj.optJSONArray("options")?.let { opts ->
+                                for (k in 0 until opts.length()) {
+                                    val g = opts.optString(k).trim()
+                                    if (g.isNotEmpty()) genreOptions.add(g)
+                                }
+                            }
+                        }
+                    }
+                }
+                catObj.optJSONArray("extraSupported")?.let { extraSupp ->
+                    for (j in 0 until extraSupp.length()) {
+                        if (extraSupp.optString(j).equals("search", ignoreCase = true)) {
+                            supportsSearch = true
+                        }
+                    }
+                }
+                catObj.optJSONArray("genres")?.let { gArr ->
+                    for (j in 0 until gArr.length()) {
+                        val g = gArr.optString(j).trim()
+                        if (g.isNotEmpty()) genreOptions.add(g)
+                    }
+                }
+
                 if (type.isNotEmpty() && id.isNotEmpty()) {
-                    catalogs.add(AddonCatalogSpec(type = type, id = id, name = catName))
+                    catalogs.add(
+                        AddonCatalogSpec(
+                            type = type,
+                            id = id,
+                            name = catName,
+                            supportsSearch = supportsSearch,
+                            genres = genreOptions.distinct()
+                        )
+                    )
                 }
             }
         }
@@ -166,14 +209,26 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
         addonDbId: Long,
         type: String,
         catalogId: String,
-        searchQuery: String = ""
+        searchQuery: String = "",
+        skip: Int = 0,
+        genre: String? = null,
+        catalogTag: String = ""
     ): List<AddonMediaItem> {
         val cleanBase = baseUrl.trimEnd('/')
         val encodedType = encodeSegment(type)
         val encodedId = encodeSegment(catalogId)
-        val url = if (searchQuery.isNotBlank()) {
-            val encodedSearch = URLEncoder.encode(searchQuery.trim(), StandardCharsets.UTF_8.name()).replace("+", "%20")
-            "$cleanBase/catalog/$encodedType/$encodedId/search=$encodedSearch.json"
+        val extras = mutableListOf<String>()
+        if (searchQuery.isNotBlank()) {
+            extras += "search=${encodeSegment(searchQuery.trim())}"
+        }
+        if (!genre.isNullOrBlank()) {
+            extras += "genre=${encodeSegment(genre.trim())}"
+        }
+        if (skip > 0) {
+            extras += "skip=$skip"
+        }
+        val url = if (extras.isNotEmpty()) {
+            "$cleanBase/catalog/$encodedType/$encodedId/${extras.joinToString("&")}.json"
         } else {
             "$cleanBase/catalog/$encodedType/$encodedId.json"
         }
@@ -190,7 +245,16 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
             val poster = meta.optString("poster", "")
             val bg = meta.optString("background", poster)
             val release = meta.optString("releaseInfo", meta.optString("year", ""))
-            val desc = meta.optString("description", "")
+            val desc = meta.optString("description_es")
+                .ifBlank { meta.optString("descriptionEs") }
+                .ifBlank { meta.optString("description", "") }
+            val genres = mutableListOf<String>()
+            meta.optJSONArray("genres")?.let { gArr ->
+                for (j in 0 until gArr.length()) {
+                    val g = gArr.optString(j).trim()
+                    if (g.isNotEmpty()) genres.add(g)
+                }
+            }
             list.add(
                 AddonMediaItem(
                     id = id,
@@ -201,11 +265,27 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
                     releaseInfo = release,
                     description = desc,
                     addonName = addonName,
-                    addonDbId = addonDbId
+                    addonDbId = addonDbId,
+                    genres = genres,
+                    catalogTag = catalogTag.ifBlank { catalogId }
                 )
             )
         }
         return list
+    }
+
+    fun matchesQuery(item: AddonMediaItem, query: String): Boolean {
+        val tokens = normalizeForMatch(query)
+            .split(Regex("""\s+"""))
+            .filter { it.length >= 2 }
+        if (tokens.isEmpty()) return true
+        val haystack = normalizeForMatch("${item.title} ${item.description} ${item.genres.joinToString(" ")}")
+        return tokens.all { token -> haystack.contains(token) }
+    }
+
+    private fun normalizeForMatch(text: String): String {
+        val normalized = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
+        return normalized.replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
     }
 
     fun fetchMetaDetail(baseUrl: String, type: String, mediaId: String): AddonMetaDetail {
@@ -215,7 +295,9 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
         val obj = JSONObject(jsonStr)
         val meta = obj.optJSONObject("meta") ?: return AddonMetaDetail()
 
-        val description = meta.optString("description", "")
+        val description = meta.optString("description_es")
+            .ifBlank { meta.optString("descriptionEs") }
+            .ifBlank { meta.optString("description", "") }
         val poster = meta.optString("poster", "")
         val background = meta.optString("background", poster)
         val release = meta.optString("releaseInfo", meta.optString("year", ""))
@@ -236,7 +318,9 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
                 val season = ep.optInt("season", 1)
                 val number = ep.optInt("episode", ep.optInt("number", i + 1))
                 val title = ep.optString("title", ep.optString("name", "Episodio $number"))
-                val overview = ep.optString("overview", "")
+                val overview = ep.optString("overview_es")
+                    .ifBlank { ep.optString("overviewEs") }
+                    .ifBlank { ep.optString("overview", "") }
                 val thumb = ep.optString("thumbnail", "")
                 episodes.add(
                     AddonEpisode(
@@ -387,6 +471,7 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
+            .header("Accept-Language", "es-419,es-MX;q=0.9,es;q=0.8")
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
             .build()
         okHttpClient.newCall(req).execute().use { response ->

@@ -87,8 +87,11 @@ fun HomeScreen(
     onOpenHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val moviesSeriesCount = (uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0) +
-        (uiState.categoryCounts[StreamCategory.SERIES] ?: 0)
+    val moviesSeriesCount = maxOf(
+        uiState.vodMoviesCount + uiState.vodSeriesCount,
+        (uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0) +
+            (uiState.categoryCounts[StreamCategory.SERIES] ?: 0)
+    )
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),

@@ -322,7 +322,7 @@ fun VodDetailScreen(
         }
 
         // Genres + Synopsis
-        if (vodState.genres.isNotEmpty() || vodState.description.isNotBlank()) {
+        if (vodState.genres.isNotEmpty() || vodState.description.isNotBlank() || vodState.isLoadingMeta) {
             item {
                 Column(
                     modifier = Modifier
@@ -358,6 +358,22 @@ fun VodDetailScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    } else if (vodState.isLoadingMeta) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = ElectricBlue,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Cargando sinopsis en español latino...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }

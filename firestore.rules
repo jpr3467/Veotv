@@ -1,0 +1,100 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidCloudPlaylist(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 120 &&
+             data.sourceUrl is string &&
+             data.sourceUrl.size() >= 8 &&
+             data.sourceUrl.size() <= 2048 &&
+             data.active is bool &&
+             (!('epgUrl' in data) || (data.epgUrl is string && data.epgUrl.size() <= 2048)) &&
+             (!('userAgent' in data) || (data.userAgent is string && data.userAgent.size() <= 512)) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidCloudAddon(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.addonId is string &&
+             data.addonId.size() >= 1 &&
+             data.addonId.size() <= 200 &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 120 &&
+             data.platform in ['STREMIO', 'NUVIO'] &&
+             data.manifestUrl is string &&
+             data.manifestUrl.size() >= 8 &&
+             data.manifestUrl.size() <= 2048 &&
+             data.enabled is bool &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/playlists/{playlistId} {
+      allow get: if isOwner(userId) && isValidId(playlistId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidId(playlistId) &&
+                       incoming().keys().hasAll(['userId', 'name', 'sourceUrl', 'active', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'name', 'sourceUrl', 'epgUrl', 'userAgent', 'active', 'createdAt', 'updatedAt']) &&
+                       isValidCloudPlaylist(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(playlistId) &&
+                       isValidCloudPlaylist(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sourceUrl', 'epgUrl', 'userAgent', 'active', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(playlistId);
+    }
+
+    match /users/{userId}/addons/{addonId} {
+      allow get: if isOwner(userId) && isValidId(addonId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidId(addonId) &&
+                       incoming().keys().hasAll(['userId', 'addonId', 'name', 'platform', 'manifestUrl', 'enabled', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'addonId', 'name', 'platform', 'manifestUrl', 'enabled', 'createdAt', 'updatedAt']) &&
+                       isValidCloudAddon(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(addonId) &&
+                       isValidCloudAddon(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['addonId', 'name', 'platform', 'manifestUrl', 'enabled', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(addonId);
+    }
+  }
+}

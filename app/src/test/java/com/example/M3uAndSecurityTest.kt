@@ -122,4 +122,69 @@ class M3uAndSecurityTest {
         assertEquals(2, episode.season)
         assertEquals(5, episode.episode)
     }
+
+    @Test
+    fun `classifies vod urls in non-movie groups and filters addon search results`() {
+        assertEquals(
+            StreamCategory.PELICULAS,
+            CategoryClassifier.classify("Infantiles", "Chupa (2023)", "https://vod.example.com/movie/user/pass/chupa.mp4")
+        )
+        assertEquals(
+            StreamCategory.SERIES,
+            CategoryClassifier.classify("Latino", "Betty la fea S01E01", "https://vod.example.com/series/user/pass/101.mkv")
+        )
+
+        val client = com.example.parser.StremioAddonClient(okhttp3.OkHttpClient())
+        val unrelated = com.example.model.AddonMediaItem(
+            id = "tt15239678",
+            type = "movie",
+            title = "Dune: Part Two",
+            posterUrl = "",
+            backgroundUrl = "",
+            releaseInfo = "2024",
+            description = "",
+            addonName = "Streaming Catalogs",
+            addonDbId = 1L
+        )
+        val relevant = com.example.model.AddonMediaItem(
+            id = "tt0233127",
+            type = "series",
+            title = "Yo soy Betty, la fea (RCN)",
+            posterUrl = "",
+            backgroundUrl = "",
+            releaseInfo = "1999",
+            description = "",
+            addonName = "Cinemeta",
+            addonDbId = 2L
+        )
+        assertFalse(client.matchesQuery(unrelated, "rcn"))
+        assertTrue(client.matchesQuery(relevant, "rcn"))
+    }
+
+    @Test
+    fun `detects spanish text and localizes genres and latam phrasing`() = kotlinx.coroutines.test.runTest {
+        val translator = com.example.parser.SpanishSynopsisTranslator(
+            okHttpClient = okhttp3.OkHttpClient(),
+            onDeviceFallback = { "Vosotros tenéis que coger el coche rápido hasta el apartamento." }
+        )
+
+        assertTrue(translator.looksAlreadySpanish("Una familia lucha por sobrevivir en la ciudad tras un apagón."))
+        assertFalse(translator.looksAlreadySpanish("Paul Atreides unites with Chani and the Fremen while on a warpath."))
+
+        val localizedGenres = translator.localizeGenresToLatinSpanish(
+            listOf("Action", "Sci-Fi", "Thriller", "Horror", "Drama")
+        )
+        assertEquals(
+            listOf("Acción", "Ciencia ficción", "Suspenso", "Terror", "Drama"),
+            localizedGenres
+        )
+
+        val polished = translator.polishLatinAmericanSpanish(
+            "Vosotros debéis usar el ordenador en el apartamento y conducir el coche."
+        )
+        assertTrue(polished.contains("ustedes", ignoreCase = true))
+        assertTrue(polished.contains("computadora", ignoreCase = true))
+        assertTrue(polished.contains("departamento", ignoreCase = true))
+        assertTrue(polished.contains("auto", ignoreCase = true))
+    }
 }

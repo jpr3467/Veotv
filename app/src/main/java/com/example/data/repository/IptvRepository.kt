@@ -31,6 +31,7 @@ import com.example.model.WatchHistoryItem
 import com.example.parser.M3uParser
 import com.example.parser.M3uTitleCleaner
 import com.example.parser.ParsedM3uPlaylist
+import com.example.parser.SpanishSynopsisTranslator
 import com.example.parser.StremioAddonClient
 import com.example.parser.XmltvEpgParser
 import com.example.security.CredentialCipher
@@ -63,6 +64,32 @@ data class PlayableStream(
     val sourceLabel: String = ""
 )
 
+data class AddonCatalogBundle(
+    val allItems: List<AddonMediaItem> = emptyList(),
+    val estrenosItems: List<AddonMediaItem> = emptyList(),
+    val topItems: List<AddonMediaItem> = emptyList(),
+    val musicItems: List<AddonMediaItem> = emptyList(),
+    val hasMore: Boolean = false
+)
+
+data class SyncableUrlPlaylist(
+    val id: Long,
+    val name: String,
+    val sourceUrl: String,
+    val epgUrl: String?,
+    val userAgent: String,
+    val isActive: Boolean
+)
+
+data class SyncableAddon(
+    val id: Long,
+    val addonId: String,
+    val name: String,
+    val platform: AddonPlatform,
+    val manifestUrl: String,
+    val isEnabled: Boolean
+)
+
 class IptvRepository(
     private val context: Context,
     private val database: VortexDatabase = VortexDatabase.getInstance(context),
@@ -80,6 +107,7 @@ class IptvRepository(
     private val historyDao: WatchHistoryDao = database.watchHistoryDao()
     private val addonDao: AddonDao = database.addonDao()
     private val addonClient = StremioAddonClient(okHttpClient)
+    private val spanishTranslator = SpanishSynopsisTranslator(okHttpClient)
 
     fun observePlaylists(): Flow<List<Playlist>> =
         playlistDao.observePlaylists().map { list -> list.map { it.toDomain() } }
@@ -104,12 +132,24 @@ class IptvRepository(
             list.map { it.toDomain() }
         }
 
+    fun observeVodMoviesCount(): Flow<Int> = channelDao.observeVodMoviesCount()
+
+    fun observeVodSeriesCount(): Flow<Int> = channelDao.observeVodSeriesCount()
+
     fun observeMoviesAndSeriesPaged(
         subCategory: StreamCategory?,
         query: String,
         limit: Int
     ): Flow<List<Channel>> =
         channelDao.observeMoviesAndSeriesPaged(subCategory?.name, query.trim(), limit).map { list ->
+            list.map { it.toDomain() }
+        }
+
+    fun observeMusicAndConcertChannels(limit: Int = 25): Flow<List<Channel>> =
+        channelDao.observeMusicAndConcertChannels(limit).map { list -> list.map { it.toDomain() } }
+
+    fun observeLiveChannelsMatchingQuery(query: String, limit: Int = 30): Flow<List<Channel>> =
+        channelDao.observeLiveChannelsMatchingQuery(query.trim(), limit).map { list ->
             list.map { it.toDomain() }
         }
 
@@ -157,6 +197,8 @@ class IptvRepository(
                                 put("type", cat.type)
                                 put("id", cat.id)
                                 put("name", cat.name)
+                                put("supportsSearch", cat.supportsSearch)
+                                put("genres", JSONArray(cat.genres))
                             }
                         )
                     }
@@ -191,75 +233,288 @@ class IptvRepository(
         addonDao.deleteAddonById(addonId)
     }
 
+    suspend fun getSyncableUrlPlaylists(): List<SyncableUrlPlaylist> = withContext(Dispatchers.IO) {
+        playlistDao.getAllPlaylistsOnce().mapNotNull { entity ->
+            if (entity.sourceType != PlaylistSourceType.URL.name) return@mapNotNull null
+            val url = cipher.decrypt(entity.encryptedSource)
+            if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return@mapNotNull null
+            val headers = decodeHeaders(cipher.decrypt(entity.encryptedCustomHeaders))
+            SyncableUrlPlaylist(
+                id = entity.id,
+                name = entity.name,
+                sourceUrl = url,
+                epgUrl = entity.epgUrl,
+                userAgent = headers["User-Agent"].orEmpty(),
+                isActive = entity.isActive
+            )
+        }
+    }
+
+    suspend fun getPlaylistSyncInfo(playlistId: Long): SyncableUrlPlaylist? = withContext(Dispatchers.IO) {
+        val entity = playlistDao.getPlaylistById(playlistId) ?: return@withContext null
+        if (entity.sourceType != PlaylistSourceType.URL.name) return@withContext null
+        val url = cipher.decrypt(entity.encryptedSource)
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return@withContext null
+        val headers = decodeHeaders(cipher.decrypt(entity.encryptedCustomHeaders))
+        SyncableUrlPlaylist(
+            id = entity.id,
+            name = entity.name,
+            sourceUrl = url,
+            epgUrl = entity.epgUrl,
+            userAgent = headers["User-Agent"].orEmpty(),
+            isActive = entity.isActive
+        )
+    }
+
+    suspend fun getSyncableAddons(): List<SyncableAddon> = withContext(Dispatchers.IO) {
+        addonDao.getAllAddonsOnce().mapNotNull { entity ->
+            val url = cipher.decrypt(entity.encryptedManifestUrl)
+            if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return@mapNotNull null
+            SyncableAddon(
+                id = entity.id,
+                addonId = entity.addonId,
+                name = entity.name,
+                platform = if (entity.sourceType == AddonPlatform.NUVIO.name) AddonPlatform.NUVIO else AddonPlatform.STREMIO,
+                manifestUrl = url,
+                isEnabled = entity.isEnabled
+            )
+        }
+    }
+
+    suspend fun getAddonSyncInfo(addonId: Long): SyncableAddon? = withContext(Dispatchers.IO) {
+        val entity = addonDao.getAddonById(addonId) ?: return@withContext null
+        val url = cipher.decrypt(entity.encryptedManifestUrl)
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return@withContext null
+        SyncableAddon(
+            id = entity.id,
+            addonId = entity.addonId,
+            name = entity.name,
+            platform = if (entity.sourceType == AddonPlatform.NUVIO.name) AddonPlatform.NUVIO else AddonPlatform.STREMIO,
+            manifestUrl = url,
+            isEnabled = entity.isEnabled
+        )
+    }
+
+    suspend fun restoreCloudPlaylistIfMissing(
+        name: String,
+        sourceUrl: String,
+        epgUrl: String?,
+        userAgent: String?,
+        active: Boolean
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanUrl = sourceUrl.trim()
+            val existing = getSyncableUrlPlaylists()
+            if (existing.any { it.sourceUrl.equals(cleanUrl, ignoreCase = true) }) {
+                return@runCatching false
+            }
+            val imported = importPlaylistFromUrl(
+                name = name,
+                url = cleanUrl,
+                epgUrl = epgUrl,
+                userAgent = userAgent.orEmpty()
+            ).getOrThrow()
+            if (!active) {
+                setPlaylistActive(imported.id, false)
+            }
+            true
+        }
+    }
+
+    suspend fun restoreCloudAddonIfMissing(
+        manifestUrl: String,
+        platform: AddonPlatform,
+        enabled: Boolean
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalized = addonClient.normalizeManifestUrl(manifestUrl)
+            val existing = getSyncableAddons()
+            if (existing.any { it.manifestUrl.equals(normalized, ignoreCase = true) }) {
+                return@runCatching false
+            }
+            val installed = installAddon(normalized, platform).getOrThrow()
+            if (!enabled) {
+                setAddonEnabled(installed.id, false)
+            }
+            true
+        }
+    }
+
     suspend fun loadAddonCatalogs(
         typeFilter: String? = null,
-        searchQuery: String = ""
-    ): Result<List<AddonMediaItem>> = withContext(Dispatchers.IO) {
+        searchQuery: String = "",
+        skip: Int = 0
+    ): Result<AddonCatalogBundle> = withContext(Dispatchers.IO) {
         runCatching {
             val enabled = addonDao.getEnabledAddons()
-            if (enabled.isEmpty()) return@runCatching emptyList()
+            val domainAddons = enabled.map { it.toDomain() }
+            val entityMap = enabled.associateBy { it.id }
 
-            val catalogAddons = enabled.map { it.toDomain() }.filter { addon ->
-                addon.catalogs.any { it.type == "movie" || it.type == "series" }
-            }
-
-            if (catalogAddons.isNotEmpty()) {
-                val items = coroutineScope {
-                    val jobs = catalogAddons.flatMap { addon ->
-                        val matchingCatalogs = addon.catalogs.filter { spec ->
-                            (typeFilter == null || spec.type.equals(typeFilter, ignoreCase = true)) &&
-                                (spec.type == "movie" || spec.type == "series")
-                        }.take(2)
-                        matchingCatalogs.map { spec ->
-                            async {
-                                val entity = addonDao.getAddonById(addon.id) ?: return@async emptyList()
-                                runCatching {
-                                    addonClient.fetchCatalog(
-                                        baseUrl = entity.baseUrl,
-                                        addonName = addon.name,
-                                        addonDbId = addon.id,
-                                        type = spec.type,
-                                        catalogId = spec.id,
-                                        searchQuery = searchQuery
-                                    ).take(30)
-                                }.getOrDefault(emptyList())
-                            }
-                        }
-                    }
-                    jobs.awaitAll().flatten().distinctBy { "${it.type}:${it.id}" }
-                }
-                if (items.isNotEmpty()) return@runCatching items
-            }
-
-            // Stream-only addons (like Nuvio / Torrentio / WebStreamr) have no catalogs of their own.
-            // Query Stremio's official Cinemeta catalog so movies & series are browsable and playable via the active addons.
             val typesToFetch = when (typeFilter) {
                 "movie" -> listOf("movie")
                 "series" -> listOf("series")
                 else -> listOf("movie", "series")
             }
+
+            if (searchQuery.isNotBlank()) {
+                val trimmedQuery = searchQuery.trim()
+                val searchableAddonJobs = domainAddons.flatMap { addon ->
+                    val entity = entityMap[addon.id] ?: return@flatMap emptyList()
+                    addon.catalogs.filter { spec ->
+                        (typeFilter == null || spec.type.equals(typeFilter, ignoreCase = true)) &&
+                            (spec.type == "movie" || spec.type == "series") &&
+                            (spec.supportsSearch || spec.id.contains("search", ignoreCase = true))
+                    }.take(4).map { spec ->
+                        spec to entity
+                    }
+                }
+
+                val results = coroutineScope {
+                    val customJobs = searchableAddonJobs.map { (spec, entity) ->
+                        async {
+                            runCatching {
+                                addonClient.fetchCatalog(
+                                    baseUrl = entity.baseUrl,
+                                    addonName = entity.name,
+                                    addonDbId = entity.id,
+                                    type = spec.type,
+                                    catalogId = spec.id,
+                                    searchQuery = trimmedQuery,
+                                    catalogTag = "search"
+                                ).filter { addonClient.matchesQuery(it, trimmedQuery) }
+                            }.getOrDefault(emptyList())
+                        }
+                    }
+
+                    val cinemetaJobs = typesToFetch.map { type ->
+                        async {
+                            runCatching {
+                                addonClient.fetchCatalog(
+                                    baseUrl = StremioAddonClient.CINEMETA_BASE_URL,
+                                    addonName = "Catálogo Stremio",
+                                    addonDbId = -1L,
+                                    type = type,
+                                    catalogId = "top",
+                                    searchQuery = trimmedQuery,
+                                    catalogTag = "search"
+                                ).take(40)
+                            }.getOrDefault(emptyList())
+                        }
+                    }
+
+                    val customResults = customJobs.awaitAll().flatten()
+                    val cinemetaResults = cinemetaJobs.awaitAll().flatten()
+                    (customResults + cinemetaResults)
+                        .distinctBy { "${it.type}:${it.id}" }
+                }
+
+                return@runCatching AddonCatalogBundle(
+                    allItems = results,
+                    hasMore = false
+                )
+            }
+
+            // Browse mode: load full catalogs from installed addons + Cinemeta popular/recent/music feeds
             coroutineScope {
-                typesToFetch.map { type ->
+                val addonBrowseJobs = domainAddons.flatMap { addon ->
+                    val entity = entityMap[addon.id] ?: return@flatMap emptyList()
+                    addon.catalogs.filter { spec ->
+                        (typeFilter == null || spec.type.equals(typeFilter, ignoreCase = true)) &&
+                            (spec.type == "movie" || spec.type == "series")
+                    }.take(5).map { spec ->
+                        async {
+                            runCatching {
+                                addonClient.fetchCatalog(
+                                    baseUrl = entity.baseUrl,
+                                    addonName = addon.name,
+                                    addonDbId = addon.id,
+                                    type = spec.type,
+                                    catalogId = spec.id,
+                                    skip = skip,
+                                    catalogTag = spec.name
+                                ).take(50)
+                            }.getOrDefault(emptyList())
+                        }
+                    }
+                }
+
+                val cinemetaTopJobs = typesToFetch.map { type ->
                     async {
                         runCatching {
                             addonClient.fetchCatalog(
                                 baseUrl = StremioAddonClient.CINEMETA_BASE_URL,
-                                addonName = "Catálogo Addons",
+                                addonName = "Cinemeta",
                                 addonDbId = -1L,
                                 type = type,
                                 catalogId = "top",
-                                searchQuery = searchQuery
+                                skip = skip,
+                                catalogTag = "top"
+                            ).take(50)
+                        }.getOrDefault(emptyList())
+                    }
+                }
+
+                val cinemetaYearJobs = if (skip == 0) {
+                    typesToFetch.map { type ->
+                        async {
+                            runCatching {
+                                addonClient.fetchCatalog(
+                                    baseUrl = StremioAddonClient.CINEMETA_BASE_URL,
+                                    addonName = "Cinemeta",
+                                    addonDbId = -1L,
+                                    type = type,
+                                    catalogId = "year",
+                                    catalogTag = "estrenos"
+                                ).take(30)
+                            }.getOrDefault(emptyList())
+                        }
+                    }
+                } else emptyList()
+
+                val cinemetaMusicJob = if (skip == 0 && typeFilter != "series") {
+                    async {
+                        runCatching {
+                            addonClient.fetchCatalog(
+                                baseUrl = StremioAddonClient.CINEMETA_BASE_URL,
+                                addonName = "Cinemeta",
+                                addonDbId = -1L,
+                                type = "movie",
+                                catalogId = "top",
+                                genre = "Music",
+                                catalogTag = "music"
                             ).take(24)
                         }.getOrDefault(emptyList())
                     }
-                }.awaitAll().flatten().distinctBy { "${it.type}:${it.id}" }
+                } else null
+
+                val addonItems = addonBrowseJobs.awaitAll().flatten()
+                val topItems = cinemetaTopJobs.awaitAll().flatten()
+                val yearItems = cinemetaYearJobs.awaitAll().flatten()
+                val musicItems = cinemetaMusicJob?.await().orEmpty()
+
+                val combined = (addonItems + topItems + yearItems + musicItems)
+                    .distinctBy { "${it.type}:${it.id}" }
+
+                AddonCatalogBundle(
+                    allItems = combined,
+                    estrenosItems = yearItems.distinctBy { "${it.type}:${it.id}" },
+                    topItems = (topItems + addonItems).distinctBy { "${it.type}:${it.id}" }.take(30),
+                    musicItems = musicItems.distinctBy { "${it.type}:${it.id}" },
+                    hasMore = (addonItems.size + topItems.size) >= 20
+                )
             }
         }
     }
 
-    suspend fun loadAddonMeta(addonDbId: Long, type: String, mediaId: String): Result<AddonMetaDetail> =
+    suspend fun loadAddonMeta(
+        addonDbId: Long,
+        type: String,
+        mediaId: String,
+        activeSeason: Int = 1
+    ): Result<AddonMetaDetail> =
         withContext(Dispatchers.IO) {
             runCatching {
+                var rawDetail: AddonMetaDetail? = null
                 if (addonDbId > 0L) {
                     val primary = addonDao.getAddonById(addonDbId)
                     if (primary != null) {
@@ -267,26 +522,48 @@ class IptvRepository(
                             addonClient.fetchMetaDetail(primary.baseUrl, type, mediaId)
                         }.getOrNull()
                         if (detail != null && (detail.description.isNotBlank() || detail.episodes.isNotEmpty())) {
-                            return@runCatching detail
+                            rawDetail = detail
                         }
                     }
                 }
 
-                val enabledMetaAddons = addonDao.getEnabledAddons().filter {
-                    it.resourcesJson.contains("meta", ignoreCase = true)
-                }
-                for (entity in enabledMetaAddons) {
-                    val detail = runCatching {
-                        addonClient.fetchMetaDetail(entity.baseUrl, type, mediaId)
-                    }.getOrNull()
-                    if (detail != null && (detail.description.isNotBlank() || detail.episodes.isNotEmpty())) {
-                        return@runCatching detail
+                if (rawDetail == null) {
+                    val enabledMetaAddons = addonDao.getEnabledAddons().filter {
+                        it.resourcesJson.contains("meta", ignoreCase = true)
+                    }
+                    for (entity in enabledMetaAddons) {
+                        val detail = runCatching {
+                            addonClient.fetchMetaDetail(entity.baseUrl, type, mediaId)
+                        }.getOrNull()
+                        if (detail != null && (detail.description.isNotBlank() || detail.episodes.isNotEmpty())) {
+                            rawDetail = detail
+                            break
+                        }
                     }
                 }
 
-                addonClient.fetchMetaDetail(StremioAddonClient.CINEMETA_BASE_URL, type, mediaId)
+                val finalRaw = rawDetail
+                    ?: addonClient.fetchMetaDetail(StremioAddonClient.CINEMETA_BASE_URL, type, mediaId)
+
+                spanishTranslator.localizeMetaDetail(finalRaw, activeSeason)
             }
         }
+
+    suspend fun translateDescriptionToLatinSpanish(text: String): String =
+        spanishTranslator.translateToLatinSpanish(text)
+
+    suspend fun localizeGenresToLatinSpanish(genres: List<String>): List<String> =
+        spanishTranslator.localizeGenresToLatinSpanish(genres)
+
+    suspend fun localizeSeasonEpisodesToLatinSpanish(
+        episodes: List<AddonEpisode>,
+        season: Int
+    ): List<AddonEpisode> = withContext(Dispatchers.IO) {
+        spanishTranslator.localizeEpisodesForSeason(episodes, season)
+    }
+
+    fun looksAlreadySpanish(text: String): Boolean =
+        spanishTranslator.looksAlreadySpanish(text)
 
     suspend fun resolveMediaMatchForM3uTitle(rawTitle: String, isSeries: Boolean): AddonMediaItem? =
         withContext(Dispatchers.IO) {
@@ -295,13 +572,15 @@ class IptvRepository(
             val targetType = if (isSeries) "series" else "movie"
 
             val enabled = addonDao.getEnabledAddons()
-            val catalogAddons = enabled.map { it.toDomain() }.filter { addon ->
-                addon.catalogs.any { it.type.equals(targetType, ignoreCase = true) }
+            val searchableAddons = enabled.map { it.toDomain() }.filter { addon ->
+                addon.catalogs.any { it.type.equals(targetType, ignoreCase = true) && it.supportsSearch }
             }
 
             val candidates = mutableListOf<AddonMediaItem>()
-            for (addon in catalogAddons.take(2)) {
-                val spec = addon.catalogs.firstOrNull { it.type.equals(targetType, ignoreCase = true) } ?: continue
+            for (addon in searchableAddons.take(3)) {
+                val spec = addon.catalogs.firstOrNull {
+                    it.type.equals(targetType, ignoreCase = true) && it.supportsSearch
+                } ?: continue
                 val entity = addonDao.getAddonById(addon.id) ?: continue
                 runCatching {
                     candidates += addonClient.fetchCatalog(
@@ -311,7 +590,7 @@ class IptvRepository(
                         type = targetType,
                         catalogId = spec.id,
                         searchQuery = cleaned.title
-                    ).take(8)
+                    ).filter { addonClient.matchesQuery(it, cleaned.title) }.take(8)
                 }
             }
 
@@ -324,7 +603,7 @@ class IptvRepository(
                         type = targetType,
                         catalogId = "top",
                         searchQuery = cleaned.title
-                    ).take(8)
+                    ).filter { addonClient.matchesQuery(it, cleaned.title) }.take(8)
                 }
             }
 
@@ -337,7 +616,7 @@ class IptvRepository(
             } ?: candidates.firstOrNull { item ->
                 item.title.lowercase().contains(normalizedTarget) ||
                     normalizedTarget.contains(item.title.lowercase())
-            } ?: candidates.first()
+            } ?: candidates.firstOrNull()
         }
 
     suspend fun loadStreamsForMedia(type: String, mediaId: String): Result<AddonStreamsFetchResult> =
@@ -849,10 +1128,16 @@ class IptvRepository(
             List(arr.length()) { i ->
                 val obj = arr.optJSONObject(i)
                 if (obj != null) {
+                    val genresArr = obj.optJSONArray("genres")
+                    val genres = if (genresArr != null) {
+                        List(genresArr.length()) { gIdx -> genresArr.optString(gIdx) }.filter { it.isNotBlank() }
+                    } else emptyList()
                     AddonCatalogSpec(
                         type = obj.optString("type"),
                         id = obj.optString("id"),
-                        name = obj.optString("name")
+                        name = obj.optString("name"),
+                        supportsSearch = obj.optBoolean("supportsSearch", false),
+                        genres = genres
                     )
                 } else null
             }.filterNotNull()

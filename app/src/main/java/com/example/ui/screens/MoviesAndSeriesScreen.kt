@@ -78,8 +78,8 @@ import com.example.model.AddonMediaItem
 import com.example.model.AddonPlatform
 import com.example.model.Channel
 import com.example.model.ChannelWithEpg
+import com.example.model.EditorialCarousel
 import com.example.model.InstalledAddon
-import com.example.model.StreamCategory
 import com.example.ui.MainUiState
 import com.example.ui.MoviesSeriesFilter
 import com.example.ui.components.ChannelGridCard
@@ -97,7 +97,9 @@ fun MoviesAndSeriesScreen(
     onSelectFilter: (MoviesSeriesFilter) -> Unit,
     onQueryChange: (String) -> Unit,
     onLoadMoreVod: () -> Unit,
+    onLoadMoreAddonCatalog: () -> Unit,
     onOpenVodChannel: (Channel) -> Unit,
+    onPlayLiveMatchChannel: (Channel) -> Unit,
     onToggleFavorite: (Channel) -> Unit,
     onShowChannelInfo: (ChannelWithEpg) -> Unit,
     onInstallAddon: (manifestUrl: String, platform: AddonPlatform) -> Unit,
@@ -110,8 +112,9 @@ fun MoviesAndSeriesScreen(
     var showAddAddonDialog by remember { mutableStateOf(false) }
     var showManageAddonsSheet by remember { mutableStateOf(false) }
 
-    val moviesCount = uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0
-    val seriesCount = uiState.categoryCounts[StreamCategory.SERIES] ?: 0
+    val moviesCount = uiState.vodMoviesCount
+    val seriesCount = uiState.vodSeriesCount
+    val isSearching = uiState.moviesSeriesQuery.isNotBlank()
 
     Column(modifier = modifier.fillMaxSize()) {
         Row(
@@ -158,7 +161,7 @@ fun MoviesAndSeriesScreen(
         OutlinedTextField(
             value = uiState.moviesSeriesQuery,
             onValueChange = onQueryChange,
-            placeholder = { Text("Buscar película o serie...") },
+            placeholder = { Text("Buscar película, serie o canal...") },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = ElectricBlue) },
             trailingIcon = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -167,10 +170,8 @@ fun MoviesAndSeriesScreen(
                             Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.cd_search_clear))
                         }
                     }
-                    if (uiState.addons.any { it.isEnabled }) {
-                        IconButton(onClick = onRefreshAddons) {
-                            Icon(Icons.Filled.Refresh, contentDescription = "Actualizar addons", tint = ElectricBlue)
-                        }
+                    IconButton(onClick = onRefreshAddons) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Actualizar catálogo", tint = ElectricBlue)
                     }
                 }
             },
@@ -221,8 +222,9 @@ fun MoviesAndSeriesScreen(
 
         val hasAddonsCatalog = uiState.addonCatalogItems.isNotEmpty()
         val hasVodChannels = uiState.moviesSeriesChannels.isNotEmpty()
+        val hasLiveMatches = isSearching && uiState.vodLiveQueryMatches.isNotEmpty()
 
-        if (!hasAddonsCatalog && !hasVodChannels && !uiState.isLoadingAddonCatalog) {
+        if (!hasAddonsCatalog && !hasVodChannels && !hasLiveMatches && !uiState.isLoadingAddonCatalog) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -240,12 +242,16 @@ fun MoviesAndSeriesScreen(
                         modifier = Modifier.size(52.dp)
                     )
                     Text(
-                        text = "Sin películas o series aún",
+                        text = if (isSearching) "Sin coincidencias para \"${uiState.moviesSeriesQuery}\"" else "Sin películas o series aún",
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Agrega un addon de Stremio o Nuvio con el botón superior o importa una lista M3U que incluya categorías de Películas o Series.",
+                        text = if (isSearching) {
+                            "Prueba con otro título o limpia la búsqueda para explorar todo el catálogo."
+                        } else {
+                            "Agrega un addon de Stremio o Nuvio con el botón superior o importa una lista M3U."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -270,18 +276,45 @@ fun MoviesAndSeriesScreen(
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), color = ElectricBlue, strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(10.dp))
-                            Text("Cargando catálogos de addons...", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                text = if (isSearching) "Buscando en todo el catálogo..." else "Cargando estrenos y catálogo...",
+                                style = MaterialTheme.typography.bodySmall
+                            )
                         }
+                    }
+                }
+
+                // Curated Editorial Carousels when browsing
+                if (!isSearching && uiState.editorialCarousels.isNotEmpty()) {
+                    items(
+                        items = uiState.editorialCarousels,
+                        key = { "carousel_${it.key}" },
+                        span = { GridItemSpan(maxLineSpan) }
+                    ) { carousel ->
+                        EditorialCarouselSection(
+                            carousel = carousel,
+                            activeChannelId = activeChannelId,
+                            onOpenAddonMedia = onOpenAddonMedia,
+                            onOpenVodChannel = onOpenVodChannel,
+                            onPlayMusicChannel = onPlayLiveMatchChannel,
+                            onToggleFavorite = onToggleFavorite,
+                            onShowChannelInfo = onShowChannelInfo
+                        )
                     }
                 }
 
                 if (hasAddonsCatalog) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Text(
-                            text = "Catálogo Stremio / Nuvio",
+                            text = if (isSearching) {
+                                "Resultados en Stremio / Nuvio (${uiState.addonCatalogItems.size})"
+                            } else {
+                                "Explorar catálogo completo (${uiState.addonCatalogItems.size})"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             color = ElectricBlue,
-                            modifier = Modifier.padding(top = 4.dp)
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = 6.dp)
                         )
                     }
 
@@ -291,6 +324,22 @@ fun MoviesAndSeriesScreen(
                             onClick = { onOpenAddonMedia(media) }
                         )
                     }
+
+                    if (!isSearching && uiState.hasMoreAddonCatalog) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            OutlinedButton(
+                                onClick = onLoadMoreAddonCatalog,
+                                enabled = !uiState.isLoadingAddonCatalog,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .testTag("load_more_addon_catalog_button"),
+                                border = BorderStroke(1.dp, ElectricBlue)
+                            ) {
+                                Text("Cargar más del catálogo", color = ElectricBlue)
+                            }
+                        }
+                    }
                 }
 
                 if (hasVodChannels) {
@@ -299,7 +348,8 @@ fun MoviesAndSeriesScreen(
                             text = "Listas M3U (Películas y Series)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(top = 8.dp)
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = 10.dp)
                         )
                     }
 
@@ -322,9 +372,31 @@ fun MoviesAndSeriesScreen(
                                     .padding(vertical = 6.dp),
                                 border = BorderStroke(1.dp, ElectricBlue)
                             ) {
-                                Text("Cargar más títulos", color = ElectricBlue)
+                                Text("Cargar más títulos M3U", color = ElectricBlue)
                             }
                         }
+                    }
+                }
+
+                if (hasLiveMatches) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Text(
+                            text = "También en tus canales M3U (${uiState.vodLiveQueryMatches.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = CrimsonRed,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = 10.dp)
+                        )
+                    }
+
+                    items(uiState.vodLiveQueryMatches, key = { "live_match_${it.channel.id}" }) { item ->
+                        ChannelGridCard(
+                            item = item,
+                            isActive = item.channel.id == activeChannelId,
+                            onPlay = { onPlayLiveMatchChannel(item.channel) },
+                            onToggleFavorite = { onToggleFavorite(item.channel) },
+                            onShowInfo = { onShowChannelInfo(item) }
+                        )
                     }
                 }
             }
@@ -356,12 +428,72 @@ fun MoviesAndSeriesScreen(
 }
 
 @Composable
+private fun EditorialCarouselSection(
+    carousel: EditorialCarousel,
+    activeChannelId: Long?,
+    onOpenAddonMedia: (AddonMediaItem) -> Unit,
+    onOpenVodChannel: (Channel) -> Unit,
+    onPlayMusicChannel: (Channel) -> Unit,
+    onToggleFavorite: (Channel) -> Unit,
+    onShowChannelInfo: (ChannelWithEpg) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = carousel.title,
+                style = MaterialTheme.typography.titleLarge,
+                color = Color.White,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = carousel.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            items(carousel.addonItems, key = { "${carousel.key}_ad_${it.type}_${it.id}" }) { media ->
+                AddonPosterCard(
+                    media = media,
+                    onClick = { onOpenAddonMedia(media) },
+                    modifier = Modifier.width(138.dp)
+                )
+            }
+            items(carousel.vodChannels, key = { "${carousel.key}_ch_${it.channel.id}" }) { item ->
+                val isMusic = carousel.key == "para_cantar" &&
+                    item.channel.category != com.example.model.StreamCategory.PELICULAS &&
+                    item.channel.category != com.example.model.StreamCategory.SERIES
+                ChannelGridCard(
+                    item = item,
+                    isActive = item.channel.id == activeChannelId,
+                    onPlay = {
+                        if (isMusic) onPlayMusicChannel(item.channel) else onOpenVodChannel(item.channel)
+                    },
+                    onToggleFavorite = { onToggleFavorite(item.channel) },
+                    onShowInfo = { onShowChannelInfo(item) },
+                    modifier = Modifier.width(200.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun AddonPosterCard(
     media: AddonMediaItem,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Card(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick),

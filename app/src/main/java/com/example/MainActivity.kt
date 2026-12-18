@@ -11,6 +11,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -31,7 +33,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
@@ -54,9 +59,11 @@ import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
@@ -64,8 +71,10 @@ import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSiz
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,18 +90,25 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.cloud.CloudSyncStatus
 import com.example.model.StreamCategory
 import com.example.ui.AppDestination
 import com.example.ui.MainViewModel
 import com.example.ui.components.ChannelInfoBottomSheet
 import com.example.ui.components.MiniPlayerBar
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.EpgScreen
 import com.example.ui.screens.FavoritesScreen
 import com.example.ui.screens.HistoryScreen
@@ -103,13 +119,18 @@ import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.PlaylistsScreen
 import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.VodDetailScreen
+import com.example.ui.screens.signOutFromAccount
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
+import com.example.ui.theme.ElevatedNavy
 import com.example.ui.theme.HighlightNavy
 import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.NavyOutline
 import com.example.ui.theme.ObsidianBlack
 import com.example.ui.theme.VortexTVTheme
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -121,8 +142,53 @@ class MainActivity : ComponentActivity() {
             VortexTVTheme {
                 val windowSizeClass = calculateWindowSizeClass(this)
                 val isWide = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
-                VortexTvApp(isWideLayout = isWide)
+                AppContent(isWideLayout = isWide)
             }
+        }
+    }
+}
+
+@Composable
+fun AppContent(isWideLayout: Boolean) {
+    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            currentUser = auth.currentUser
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    }
+
+    val user = currentUser
+    if (user == null) {
+        AuthScreen(
+            onAuthSuccess = { currentUser = Firebase.auth.currentUser }
+        )
+    } else {
+        val uid = user.uid
+        key(uid) {
+            val viewModel: MainViewModel = viewModel(
+                key = uid,
+                factory = viewModelFactory {
+                    initializer {
+                        val app = checkNotNull(this[APPLICATION_KEY]) {
+                            "APPLICATION_KEY missing from CreationExtras"
+                        }
+                        val databaseId = app.getString(R.string.firestore_database_id)
+                        MainViewModel(
+                            appContext = app.applicationContext,
+                            databaseId = databaseId,
+                            currentUserId = uid
+                        )
+                    }
+                }
+            )
+            VortexTvApp(
+                isWideLayout = isWideLayout,
+                userEmail = user.email.orEmpty(),
+                userDisplayName = user.displayName.orEmpty(),
+                viewModel = viewModel
+            )
         }
     }
 }
@@ -137,7 +203,9 @@ private data class NavDrawerMenuItem(
 @Composable
 fun VortexTvApp(
     isWideLayout: Boolean,
-    viewModel: MainViewModel = viewModel()
+    userEmail: String,
+    userDisplayName: String,
+    viewModel: MainViewModel
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
@@ -151,6 +219,7 @@ fun VortexTvApp(
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
+    val credentialManager = remember(context) { CredentialManager.create(context) }
 
     var pendingFileCallback by remember { mutableStateOf<((Uri, String) -> Unit)?>(null) }
 
@@ -222,8 +291,11 @@ fun VortexTvApp(
     val isPlayerFullscreen = currentRoute == AppDestination.PLAYER.route && playerState.isFullscreen
     val isImmersiveRoute = currentRoute == AppDestination.PLAYER.route || currentRoute == AppDestination.VOD_DETAIL.route
     val currentTitle = AppDestination.entries.firstOrNull { it.route == currentRoute }?.label ?: "VortexTV"
-    val moviesSeriesTotal = (uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0) +
-        (uiState.categoryCounts[StreamCategory.SERIES] ?: 0)
+    val moviesSeriesTotal = maxOf(
+        uiState.vodMoviesCount + uiState.vodSeriesCount,
+        (uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0) +
+            (uiState.categoryCounts[StreamCategory.SERIES] ?: 0)
+    )
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -232,7 +304,7 @@ fun VortexTvApp(
             ModalDrawerSheet(
                 drawerContainerColor = MidnightNavy,
                 drawerContentColor = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.width(290.dp)
+                modifier = Modifier.width(296.dp)
             ) {
                 Column(
                     modifier = Modifier
@@ -267,9 +339,106 @@ fun VortexTvApp(
                         }
                     }
 
+                    // Signed-in Gmail & Cloud Sync Card
+                    Surface(
+                        color = ElevatedNavy,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, NavyOutline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = when (uiState.cloudSyncStatus) {
+                                        CloudSyncStatus.Syncing -> Icons.Filled.CloudSync
+                                        else -> Icons.Filled.CloudDone
+                                    },
+                                    contentDescription = null,
+                                    tint = ElectricBlue,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    if (userDisplayName.isNotBlank()) {
+                                        Text(
+                                            text = userDisplayName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = userEmail.ifBlank { "Cuenta Google conectada" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            val syncLabel = when (val st = uiState.cloudSyncStatus) {
+                                CloudSyncStatus.Syncing -> "Sincronizando nube..."
+                                is CloudSyncStatus.Synced -> "Respaldado (${st.playlists} listas • ${st.addons} addons)"
+                                is CloudSyncStatus.Error -> "Sin conexión a nube"
+                                CloudSyncStatus.Idle -> "Nube lista"
+                            }
+                            Text(
+                                text = syncLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ElectricBlue
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { viewModel.syncWithCloud(showFeedback = true) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("drawer_sync_cloud_button"),
+                                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.5f))
+                                ) {
+                                    Text("Sincronizar", style = MaterialTheme.typography.labelSmall, color = ElectricBlue)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        coroutineScope.launch { drawerState.close() }
+                                        signOutFromAccount(
+                                            credentialManager = credentialManager,
+                                            scope = coroutineScope,
+                                            onBeforeSignOut = {
+                                                viewModel.playerController.stopPlayback()
+                                            }
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("drawer_sign_out_button"),
+                                    border = BorderStroke(1.dp, CrimsonRed.copy(alpha = 0.5f))
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                                        contentDescription = "Cerrar sesión",
+                                        tint = CrimsonRed,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     HorizontalDivider(
                         color = NavyOutline,
-                        modifier = Modifier.padding(vertical = 12.dp)
+                        modifier = Modifier.padding(vertical = 10.dp)
                     )
 
                     drawerItems.forEach { item ->
@@ -486,6 +655,7 @@ fun VortexTvApp(
                             onSelectFilter = viewModel::selectMoviesSeriesFilter,
                             onQueryChange = viewModel::updateMoviesSeriesQuery,
                             onLoadMoreVod = viewModel::loadMoreMoviesSeries,
+                            onLoadMoreAddonCatalog = viewModel::loadMoreAddonCatalog,
                             onOpenVodChannel = { channel ->
                                 viewModel.openVodFromChannel(channel) {
                                     navController.navigate(AppDestination.VOD_DETAIL.route) {
@@ -493,12 +663,17 @@ fun VortexTvApp(
                                     }
                                 }
                             },
+                            onPlayLiveMatchChannel = { channel ->
+                                viewModel.playChannel(channel) {
+                                    navigateTo(AppDestination.PLAYER)
+                                }
+                            },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onShowChannelInfo = viewModel::showChannelInfo,
                             onInstallAddon = viewModel::installAddon,
                             onToggleAddonEnabled = viewModel::toggleAddonEnabled,
                             onDeleteAddon = viewModel::deleteAddon,
-                            onRefreshAddons = { viewModel.refreshAddonCatalogs() },
+                            onRefreshAddons = { viewModel.refreshAddonCatalogs(resetSkip = true) },
                             onOpenAddonMedia = { media ->
                                 viewModel.openVodFromAddon(media) {
                                     navController.navigate(AppDestination.VOD_DETAIL.route) {

@@ -29,6 +29,9 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlists ORDER BY isActive DESC, lastUpdatedMillis DESC")
     fun observePlaylists(): Flow<List<PlaylistEntity>>
 
+    @Query("SELECT * FROM playlists ORDER BY lastUpdatedMillis DESC")
+    suspend fun getAllPlaylistsOnce(): List<PlaylistEntity>
+
     @Query("SELECT * FROM playlists WHERE id = :id")
     suspend fun getPlaylistById(id: Long): PlaylistEntity?
 
@@ -91,17 +94,96 @@ interface ChannelDao {
 
     @Query(
         """
+        SELECT COUNT(*) FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+          AND (
+            c.category = 'PELICULAS'
+            OR c.maskedStreamUrl LIKE '%/movie/%'
+            OR (
+              (c.maskedStreamUrl LIKE '%.mp4%' OR c.maskedStreamUrl LIKE '%.mkv%' OR c.maskedStreamUrl LIKE '%.avi%' OR c.maskedStreamUrl LIKE '%.mov%')
+              AND c.category != 'SERIES'
+              AND c.maskedStreamUrl NOT LIKE '%/series/%'
+            )
+          )
+        """
+    )
+    fun observeVodMoviesCount(): Flow<Int>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+          AND (c.category = 'SERIES' OR c.maskedStreamUrl LIKE '%/series/%')
+        """
+    )
+    fun observeVodSeriesCount(): Flow<Int>
+
+    @Query(
+        """
         SELECT c.* FROM channels c
         INNER JOIN playlists p ON c.playlistId = p.id
         WHERE p.isActive = 1
-          AND c.category IN ('PELICULAS', 'SERIES')
-          AND (:subCategory IS NULL OR c.category = :subCategory)
+          AND (
+            c.category IN ('PELICULAS', 'SERIES')
+            OR c.maskedStreamUrl LIKE '%/movie/%'
+            OR c.maskedStreamUrl LIKE '%/series/%'
+            OR c.maskedStreamUrl LIKE '%.mp4%'
+            OR c.maskedStreamUrl LIKE '%.mkv%'
+            OR c.maskedStreamUrl LIKE '%.avi%'
+            OR c.maskedStreamUrl LIKE '%.mov%'
+          )
+          AND (
+            :subCategory IS NULL
+            OR (:subCategory = 'SERIES' AND (c.category = 'SERIES' OR c.maskedStreamUrl LIKE '%/series/%'))
+            OR (:subCategory = 'PELICULAS' AND c.category != 'SERIES' AND c.maskedStreamUrl NOT LIKE '%/series/%')
+          )
           AND (:query = '' OR c.name LIKE '%' || :query || '%' OR c.rawGroupTitle LIKE '%' || :query || '%')
         ORDER BY c.sortOrder ASC
         LIMIT :limit
         """
     )
     fun observeMoviesAndSeriesPaged(subCategory: String?, query: String, limit: Int): Flow<List<ChannelEntity>>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+          AND (
+            c.category = 'MUSICA'
+            OR c.rawGroupTitle LIKE '%music%'
+            OR c.rawGroupTitle LIKE '%músic%'
+            OR c.rawGroupTitle LIKE '%concierto%'
+            OR c.rawGroupTitle LIKE '%karaoke%'
+            OR c.name LIKE '%concierto%'
+            OR c.name LIKE '%musical%'
+          )
+        ORDER BY c.sortOrder ASC
+        LIMIT :limit
+        """
+    )
+    fun observeMusicAndConcertChannels(limit: Int = 25): Flow<List<ChannelEntity>>
+
+    @Query(
+        """
+        SELECT c.* FROM channels c
+        INNER JOIN playlists p ON c.playlistId = p.id
+        WHERE p.isActive = 1
+          AND :query != ''
+          AND (c.name LIKE '%' || :query || '%' OR c.rawGroupTitle LIKE '%' || :query || '%')
+          AND c.category NOT IN ('PELICULAS', 'SERIES')
+          AND c.maskedStreamUrl NOT LIKE '%/movie/%'
+          AND c.maskedStreamUrl NOT LIKE '%/series/%'
+          AND c.maskedStreamUrl NOT LIKE '%.mp4%'
+          AND c.maskedStreamUrl NOT LIKE '%.mkv%'
+          AND c.maskedStreamUrl NOT LIKE '%.avi%'
+        ORDER BY c.sortOrder ASC
+        LIMIT :limit
+        """
+    )
+    fun observeLiveChannelsMatchingQuery(query: String, limit: Int = 30): Flow<List<ChannelEntity>>
 
     @Query(
         """
@@ -210,6 +292,9 @@ interface WatchHistoryDao {
 interface AddonDao {
     @Query("SELECT * FROM addons ORDER BY installedAtMillis DESC")
     fun observeAddons(): Flow<List<AddonEntity>>
+
+    @Query("SELECT * FROM addons ORDER BY installedAtMillis DESC")
+    suspend fun getAllAddonsOnce(): List<AddonEntity>
 
     @Query("SELECT * FROM addons WHERE isEnabled = 1 ORDER BY installedAtMillis DESC")
     suspend fun getEnabledAddons(): List<AddonEntity>

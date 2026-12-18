@@ -82,14 +82,32 @@ object CategoryClassifier {
         "uk", "france", "italia", "germany", "brasil", "portugal", "latino"
     )
 
+    private val vodVideoExtRegex = Regex("""(?i)\.(mp4|mkv|avi|mov|webm)(?:\?|$)""")
+    private val vodSeriesMarkerRegex = Regex("""(?i)\b(s\d{1,2}\s*[-_.]?\s*e\d{1,3}|\d{1,2}x\d{1,3}|temporada|season|episod[io]o|cap[ií]tulo)\b""")
+
     fun classify(groupTitle: String, channelName: String, streamUrl: String = ""): StreamCategory {
+        val cleanUrl = streamUrl.substringBefore('|').trim()
+        val combinedMeta = "${groupTitle.lowercase()} ${channelName.lowercase()}"
+
+        if (cleanUrl.contains("/series/", ignoreCase = true)) {
+            return StreamCategory.SERIES
+        }
+        if (cleanUrl.contains("/movie/", ignoreCase = true)) {
+            return StreamCategory.PELICULAS
+        }
+        if (vodVideoExtRegex.containsMatchIn(cleanUrl)) {
+            return if (vodSeriesMarkerRegex.containsMatchIn(combinedMeta) ||
+                seriesKeywords.any { combinedMeta.contains(it) }
+            ) {
+                StreamCategory.SERIES
+            } else {
+                StreamCategory.PELICULAS
+            }
+        }
+
         classifyText(groupTitle.lowercase())?.let { return it }
         classifyText(channelName.lowercase())?.let { return it }
-        return when {
-            streamUrl.contains("/movie/", ignoreCase = true) -> StreamCategory.PELICULAS
-            streamUrl.contains("/series/", ignoreCase = true) -> StreamCategory.SERIES
-            else -> StreamCategory.OTROS
-        }
+        return StreamCategory.OTROS
     }
 
     private fun classifyText(text: String): StreamCategory? {
