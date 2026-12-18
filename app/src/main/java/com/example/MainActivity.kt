@@ -1,6 +1,8 @@
 package com.example
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -9,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -37,10 +40,12 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlaylistPlay
@@ -78,6 +83,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,6 +109,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.cloud.CloudSyncStatus
+import com.example.data.cloud.FirebaseAvailability
 import com.example.model.StreamCategory
 import com.example.ui.AppDestination
 import com.example.ui.MainViewModel
@@ -138,10 +145,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val isTvDevice = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
         setContent {
             VortexTVTheme {
                 val windowSizeClass = calculateWindowSizeClass(this)
-                val isWide = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
+                val isWide = (windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact) || isTvDevice
                 AppContent(isWideLayout = isWide)
             }
         }
@@ -150,31 +159,55 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AppContent(isWideLayout: Boolean) {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
+    val context = LocalContext.current
+    val isFirebaseReady = remember(context) { FirebaseAvailability.isReady(context) }
+    var currentUser by remember {
+        mutableStateOf(
+            if (isFirebaseReady) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+        )
+    }
+    var isLocalMode by rememberSaveable(isFirebaseReady) { mutableStateOf(!isFirebaseReady) }
+
+    DisposableEffect(isFirebaseReady) {
+        if (!isFirebaseReady) {
+            return@DisposableEffect onDispose {}
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+        val auth = runCatching { Firebase.auth }.getOrNull()
+            ?: return@DisposableEffect onDispose {}
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            currentUser = firebaseAuth.currentUser
+            if (firebaseAuth.currentUser != null) {
+                isLocalMode = false
+            }
+        }
+        auth.addAuthStateListener(listener)
+        onDispose { auth.removeAuthStateListener(listener) }
     }
 
     val user = currentUser
-    if (user == null) {
+    if (user == null && !isLocalMode) {
         AuthScreen(
-            onAuthSuccess = { currentUser = Firebase.auth.currentUser }
+            onAuthSuccess = {
+                currentUser = if (isFirebaseReady) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+            },
+            onContinueLocal = {
+                isLocalMode = true
+            }
         )
     } else {
-        val uid = user.uid
-        key(uid) {
+        val uid = user?.uid.orEmpty()
+        val vmKey = uid.ifBlank { "local_guest" }
+        key(vmKey) {
             val viewModel: MainViewModel = viewModel(
-                key = uid,
+                key = vmKey,
                 factory = viewModelFactory {
                     initializer {
                         val app = checkNotNull(this[APPLICATION_KEY]) {
                             "APPLICATION_KEY missing from CreationExtras"
                         }
-                        val databaseId = app.getString(R.string.firestore_database_id)
+                        val databaseId = if (isFirebaseReady && uid.isNotBlank()) {
+                            runCatching { app.getString(R.string.firestore_database_id) }.getOrDefault("")
+                        } else ""
                         MainViewModel(
                             appContext = app.applicationContext,
                             databaseId = databaseId,
@@ -185,8 +218,11 @@ fun AppContent(isWideLayout: Boolean) {
             )
             VortexTvApp(
                 isWideLayout = isWideLayout,
-                userEmail = user.email.orEmpty(),
-                userDisplayName = user.displayName.orEmpty(),
+                isSignedIn = user != null,
+                isFirebaseReady = isFirebaseReady,
+                userEmail = user?.email.orEmpty(),
+                userDisplayName = user?.displayName.orEmpty(),
+                onRequestGoogleSignIn = { isLocalMode = false },
                 viewModel = viewModel
             )
         }
@@ -203,8 +239,11 @@ private data class NavDrawerMenuItem(
 @Composable
 fun VortexTvApp(
     isWideLayout: Boolean,
+    isSignedIn: Boolean,
+    isFirebaseReady: Boolean,
     userEmail: String,
     userDisplayName: String,
+    onRequestGoogleSignIn: () -> Unit,
     viewModel: MainViewModel
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -339,7 +378,7 @@ fun VortexTvApp(
                         }
                     }
 
-                    // Signed-in Gmail & Cloud Sync Card
+                    // Account / Local Mode & Cloud Sync Card
                     Surface(
                         color = ElevatedNavy,
                         shape = RoundedCornerShape(14.dp),
@@ -352,85 +391,141 @@ fun VortexTvApp(
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = when (uiState.cloudSyncStatus) {
-                                        CloudSyncStatus.Syncing -> Icons.Filled.CloudSync
-                                        else -> Icons.Filled.CloudDone
-                                    },
-                                    contentDescription = null,
-                                    tint = ElectricBlue,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    if (userDisplayName.isNotBlank()) {
+                            if (isSignedIn) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = when (uiState.cloudSyncStatus) {
+                                            CloudSyncStatus.Syncing -> Icons.Filled.CloudSync
+                                            else -> Icons.Filled.CloudDone
+                                        },
+                                        contentDescription = null,
+                                        tint = ElectricBlue,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        if (userDisplayName.isNotBlank()) {
+                                            Text(
+                                                text = userDisplayName,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                         Text(
-                                            text = userDisplayName,
+                                            text = userEmail.ifBlank { "Cuenta Google conectada" },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+
+                                val syncLabel = when (val st = uiState.cloudSyncStatus) {
+                                    CloudSyncStatus.Syncing -> "Sincronizando nube..."
+                                    is CloudSyncStatus.Synced -> "Respaldado (${st.playlists} listas • ${st.addons} addons)"
+                                    is CloudSyncStatus.Error -> "Sin conexión a nube"
+                                    CloudSyncStatus.Idle -> "Nube lista"
+                                }
+                                Text(
+                                    text = syncLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ElectricBlue
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.syncWithCloud(showFeedback = true) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("drawer_sync_cloud_button"),
+                                        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.5f))
+                                    ) {
+                                        Text("Sincronizar", style = MaterialTheme.typography.labelSmall, color = ElectricBlue)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            coroutineScope.launch { drawerState.close() }
+                                            signOutFromAccount(
+                                                credentialManager = credentialManager,
+                                                scope = coroutineScope,
+                                                onBeforeSignOut = {
+                                                    viewModel.playerController.stopPlayback()
+                                                }
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("drawer_sign_out_button"),
+                                        border = BorderStroke(1.dp, CrimsonRed.copy(alpha = 0.5f))
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                                            contentDescription = "Cerrar sesión",
+                                            tint = CrimsonRed,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Devices,
+                                        contentDescription = null,
+                                        tint = ElectricBlue,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Modo local (este dispositivo)",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = Color.White,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                    }
-                                    Text(
-                                        text = userEmail.ifBlank { "Cuenta Google conectada" },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-
-                            val syncLabel = when (val st = uiState.cloudSyncStatus) {
-                                CloudSyncStatus.Syncing -> "Sincronizando nube..."
-                                is CloudSyncStatus.Synced -> "Respaldado (${st.playlists} listas • ${st.addons} addons)"
-                                is CloudSyncStatus.Error -> "Sin conexión a nube"
-                                CloudSyncStatus.Idle -> "Nube lista"
-                            }
-                            Text(
-                                text = syncLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ElectricBlue
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = { viewModel.syncWithCloud(showFeedback = true) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("drawer_sync_cloud_button"),
-                                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.5f))
-                                ) {
-                                    Text("Sincronizar", style = MaterialTheme.typography.labelSmall, color = ElectricBlue)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        coroutineScope.launch { drawerState.close() }
-                                        signOutFromAccount(
-                                            credentialManager = credentialManager,
-                                            scope = coroutineScope,
-                                            onBeforeSignOut = {
-                                                viewModel.playerController.stopPlayback()
-                                            }
+                                        Text(
+                                            text = if (isFirebaseReady) {
+                                                "Conecta tu Gmail para sincronizar entre dispositivos"
+                                            } else {
+                                                "Tus listas y addons se guardan en este dispositivo"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
                                         )
-                                    },
-                                    modifier = Modifier.testTag("drawer_sign_out_button"),
-                                    border = BorderStroke(1.dp, CrimsonRed.copy(alpha = 0.5f))
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Logout,
-                                        contentDescription = "Cerrar sesión",
-                                        tint = CrimsonRed,
-                                        modifier = Modifier.size(16.dp)
-                                    )
+                                    }
+                                }
+                                if (isFirebaseReady) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            coroutineScope.launch { drawerState.close() }
+                                            onRequestGoogleSignIn()
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("drawer_connect_google_button"),
+                                        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.5f))
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Login,
+                                            contentDescription = null,
+                                            tint = ElectricBlue,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Conectar Gmail", style = MaterialTheme.typography.labelSmall, color = ElectricBlue)
+                                    }
                                 }
                             }
                         }
@@ -600,8 +695,8 @@ fun VortexTvApp(
                 NavHost(
                     navController = navController,
                     startDestination = AppDestination.HOME.route,
-                    enterTransition = { fadeIn() },
-                    exitTransition = { fadeOut() },
+                    enterTransition = { fadeIn(animationSpec = tween(130)) },
+                    exitTransition = { fadeOut(animationSpec = tween(100)) },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxSize()

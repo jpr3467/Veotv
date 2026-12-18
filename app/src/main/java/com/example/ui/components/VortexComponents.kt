@@ -44,11 +44,18 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -74,6 +81,19 @@ import com.example.ui.theme.ObsidianBlack
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+fun Modifier.tvFocusOutline(shape: Shape): Modifier = composed {
+    var isFocused by remember { mutableStateOf(false) }
+    this
+        .onFocusChanged { isFocused = it.isFocused }
+        .then(
+            if (isFocused) {
+                Modifier.border(width = 2.dp, color = ElectricBlue, shape = shape)
+            } else {
+                Modifier
+            }
+        )
+}
 
 @Composable
 fun ChannelLogoBox(
@@ -170,13 +190,15 @@ fun ChannelGridCard(
     modifier: Modifier = Modifier
 ) {
     val channel = item.channel
+    val cardShape = RoundedCornerShape(18.dp)
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(cardShape)
+            .tvFocusOutline(cardShape)
             .clickable(onClick = onPlay)
             .testTag("channel_card_${channel.id}"),
-        shape = RoundedCornerShape(18.dp),
+        shape = cardShape,
         colors = CardDefaults.cardColors(
             containerColor = if (isActive) HighlightNavy else ElevatedNavy
         ),
@@ -283,12 +305,14 @@ fun ChannelListRowCard(
     modifier: Modifier = Modifier
 ) {
     val channel = item.channel
+    val rowShape = RoundedCornerShape(16.dp)
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(rowShape)
+            .tvFocusOutline(rowShape)
             .clickable(onClick = onPlay),
-        shape = RoundedCornerShape(16.dp),
+        shape = rowShape,
         colors = CardDefaults.cardColors(
             containerColor = if (isActive) HighlightNavy else ElevatedNavy
         ),

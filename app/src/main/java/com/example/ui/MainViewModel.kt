@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.cloud.CloudSyncRepository
 import com.example.data.cloud.CloudSyncStatus
+import com.example.data.cloud.FirebaseAvailability
 import com.example.data.repository.AddonCatalogBundle
 import com.example.data.repository.IptvRepository
 import com.example.data.repository.PlayableStream
@@ -127,18 +128,22 @@ class MainViewModel(
 ) : ViewModel() {
 
     private val repository = IptvRepository(appContext)
-    private val cloudSync = CloudSyncRepository(FirebaseFirestore.getInstance(databaseId))
+    private val cloudSync: CloudSyncRepository? = if (
+        currentUserId.isNotBlank() && FirebaseAvailability.isReady(appContext)
+    ) {
+        runCatching { CloudSyncRepository(FirebaseFirestore.getInstance(databaseId)) }.getOrNull()
+    } else null
     val playerController = VortexPlayerController(appContext, viewModelScope)
 
     private val _selectedCategory = MutableStateFlow<StreamCategory?>(null)
-    private val _liveLimit = MutableStateFlow(120)
+    private val _liveLimit = MutableStateFlow(90)
 
     private val _moviesSeriesFilter = MutableStateFlow(MoviesSeriesFilter.ALL)
     private val _moviesSeriesQuery = MutableStateFlow("")
-    private val _moviesSeriesLimit = MutableStateFlow(200)
+    private val _moviesSeriesLimit = MutableStateFlow(100)
 
     private val _searchQuery = MutableStateFlow("")
-    private val _searchLimit = MutableStateFlow(120)
+    private val _searchLimit = MutableStateFlow(90)
 
     private val _importFeedback = MutableStateFlow(ImportFeedbackState())
     private val _selectedChannelInfo = MutableStateFlow<ChannelWithEpg?>(null)
@@ -206,13 +211,32 @@ class MainViewModel(
         MetaSummary(playlists, totalCount, categoryCounts, featured, favorites)
     }
 
+    private val editorialCarouselsFlow = combine(
+        _addonCatalogBundle,
+        _moviesSeriesQuery,
+        moviesSeriesPagedFlow,
+        repository.observeMusicAndConcertChannels(20)
+    ) { bundle, query, vodList, musicList ->
+        if (query.isNotBlank()) {
+            emptyList()
+        } else {
+            val vodWrapped = vodList.map { ChannelWithEpg(channel = it) }
+            val musicWrapped = musicList.map { ChannelWithEpg(channel = it) }
+            buildEditorialCarousels(
+                bundle = bundle,
+                vodChannels = vodWrapped,
+                musicChannels = musicWrapped
+            )
+        }
+    }.flowOn(Dispatchers.Default)
+
     private val vodCountsAndMusicFlow = combine(
         repository.observeVodMoviesCount(),
         repository.observeVodSeriesCount(),
-        repository.observeMusicAndConcertChannels(25),
+        editorialCarouselsFlow,
         vodLiveQueryMatchesFlow
-    ) { mCount, sCount, musicChannels, liveMatches ->
-        VodExtraMeta(mCount, sCount, musicChannels, liveMatches)
+    ) { mCount, sCount, carousels, liveMatches ->
+        VodExtraMeta(mCount, sCount, carousels, liveMatches)
     }
 
     private val pagedListsFlow = combine(
@@ -276,18 +300,8 @@ class MainViewModel(
         val enrichedMovies = enrichList(paged.moviesSeries)
         val enrichedSearch = enrichList(paged.search)
         val enrichedVodLiveMatches = enrichList(vodMeta.liveMatches)
-        val enrichedMusic = enrichList(vodMeta.musicChannels)
 
         val bundle = extra.addonSnapshot.catalogBundle
-        val carousels = if (filters.moviesSeriesQuery.isBlank()) {
-            buildEditorialCarousels(
-                bundle = bundle,
-                vodChannels = enrichedMovies,
-                musicChannels = enrichedMusic
-            )
-        } else {
-            emptyList()
-        }
 
         MainUiState(
             playlists = meta.playlists,
@@ -315,7 +329,7 @@ class MainViewModel(
             hasEpgData = epgGrouped.isNotEmpty(),
             addons = extra.addonSnapshot.addons,
             addonCatalogItems = bundle.allItems,
-            editorialCarousels = carousels,
+            editorialCarousels = vodMeta.carousels,
             hasMoreAddonCatalog = bundle.hasMore,
             isLoadingAddonCatalog = extra.addonSnapshot.isLoadingCatalog,
             vodDetail = extra.addonSnapshot.vodDetail,
@@ -330,13 +344,17 @@ class MainViewModel(
         )
 
     init {
-        if (currentUserId.isNotBlank()) {
+        if (currentUserId.isNotBlank() && cloudSync != null) {
             syncWithCloud(showFeedback = false)
         }
-        refreshAddonCatalogs(resetSkip = true)
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(180)
+            refreshAddonCatalogs(resetSkip = true)
+        }
     }
 
     fun syncWithCloud(showFeedback: Boolean = false) {
+        val syncRepo = cloudSync ?: return
         if (currentUserId.isBlank()) return
         cloudSyncJob?.cancel()
         cloudSyncJob = viewModelScope.launch {
@@ -346,8 +364,8 @@ class MainViewModel(
                 val localPlaylists = repository.getSyncableUrlPlaylists()
                 val localAddons = repository.getSyncableAddons()
 
-                val cloudPlaylistsRes = cloudSync.fetchCloudPlaylists(currentUserId)
-                val cloudAddonsRes = cloudSync.fetchCloudAddons(currentUserId)
+                val cloudPlaylistsRes = syncRepo.fetchCloudPlaylists(currentUserId)
+                val cloudAddonsRes = syncRepo.fetchCloudAddons(currentUserId)
 
                 val cloudPlaylists = cloudPlaylistsRes.getOrElse { err ->
                     _cloudSyncStatus.value = CloudSyncStatus.Error(err.localizedMessage ?: "Error de nube")
@@ -364,7 +382,7 @@ class MainViewModel(
                 var uploadedCount = 0
                 localPlaylists.forEach { pl ->
                     if (!cloudPlaylistUrls.contains(pl.sourceUrl.lowercase())) {
-                        cloudSync.upsertPlaylist(
+                        syncRepo.upsertPlaylist(
                             name = pl.name,
                             sourceUrl = pl.sourceUrl,
                             epgUrl = pl.epgUrl,
@@ -376,7 +394,7 @@ class MainViewModel(
                 }
                 localAddons.forEach { ad ->
                     if (!cloudAddonUrls.contains(ad.manifestUrl.lowercase())) {
-                        cloudSync.upsertAddon(
+                        syncRepo.upsertAddon(
                             addonId = ad.addonId,
                             name = ad.name,
                             platform = ad.platform.name,
@@ -443,8 +461,7 @@ class MainViewModel(
         val allItems = bundle.allItems
         if (allItems.isEmpty() && vodChannels.isEmpty() && musicChannels.isEmpty()) return emptyList()
 
-        val yearRegex = Regex("""\b(19\d{2}|20\d{2})\b""")
-        fun extractYear(text: String): Int? = yearRegex.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        fun extractYear(text: String): Int? = YEAR_REGEX.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
         val estrenosAddon = (bundle.estrenosItems + allItems.filter {
             val yr = extractYear(it.releaseInfo)
@@ -554,31 +571,31 @@ class MainViewModel(
 
     fun selectCategory(category: StreamCategory?) {
         _selectedCategory.value = category
-        _liveLimit.value = 120
+        _liveLimit.value = 90
     }
 
     fun loadMoreLiveChannels() {
-        _liveLimit.update { it + 120 }
+        _liveLimit.update { it + 90 }
     }
 
     fun selectMoviesSeriesFilter(filter: MoviesSeriesFilter) {
         _moviesSeriesFilter.value = filter
-        _moviesSeriesLimit.value = 200
+        _moviesSeriesLimit.value = 100
         refreshAddonCatalogs(resetSkip = true)
     }
 
     fun updateMoviesSeriesQuery(query: String) {
         _moviesSeriesQuery.value = query
-        _moviesSeriesLimit.value = 200
+        _moviesSeriesLimit.value = 100
         catalogRefreshJob?.cancel()
         catalogRefreshJob = viewModelScope.launch {
-            kotlinx.coroutines.delay(320)
+            kotlinx.coroutines.delay(280)
             refreshAddonCatalogs(searchQuery = query, resetSkip = true)
         }
     }
 
     fun loadMoreMoviesSeries() {
-        _moviesSeriesLimit.update { it + 200 }
+        _moviesSeriesLimit.update { it + 100 }
     }
 
     fun loadMoreAddonCatalog() {
@@ -590,11 +607,11 @@ class MainViewModel(
 
     fun updateSearchQuery(query: String) {
         _searchQuery.value = query
-        _searchLimit.value = 120
+        _searchLimit.value = 90
     }
 
     fun loadMoreSearchResults() {
-        _searchLimit.update { it + 120 }
+        _searchLimit.update { it + 90 }
     }
 
     fun showChannelInfo(channel: ChannelWithEpg?) {
@@ -1009,7 +1026,7 @@ class MainViewModel(
             repository.installAddon(manifestUrl, platform)
                 .onSuccess { addon ->
                     repository.getAddonSyncInfo(addon.id)?.let { info ->
-                        cloudSync.upsertAddon(
+                        cloudSync?.upsertAddon(
                             addonId = info.addonId,
                             name = info.name,
                             platform = info.platform.name,
@@ -1018,7 +1035,11 @@ class MainViewModel(
                         )
                     }
                     _importFeedback.value = ImportFeedbackState(
-                        successMessage = "Addon ${addon.platform.displayName} \"${addon.name}\" agregado y guardado en la nube."
+                        successMessage = if (cloudSync != null) {
+                            "Addon ${addon.platform.displayName} \"${addon.name}\" agregado y guardado en la nube."
+                        } else {
+                            "Addon ${addon.platform.displayName} \"${addon.name}\" agregado."
+                        }
                     )
                     refreshAddonCatalogs(resetSkip = true)
                     if (_vodDetail.value.title.isNotBlank()) {
@@ -1038,7 +1059,7 @@ class MainViewModel(
             val syncInfo = repository.getAddonSyncInfo(addonId)
             repository.setAddonEnabled(addonId, enabled)
             if (syncInfo != null) {
-                cloudSync.updateAddonEnabled(syncInfo.manifestUrl, enabled)
+                cloudSync?.updateAddonEnabled(syncInfo.manifestUrl, enabled)
             }
             refreshAddonCatalogs(resetSkip = true)
             if (_vodDetail.value.title.isNotBlank()) {
@@ -1052,7 +1073,7 @@ class MainViewModel(
             val syncInfo = repository.getAddonSyncInfo(addonId)
             repository.deleteAddon(addonId)
             if (syncInfo != null) {
-                cloudSync.deleteAddon(syncInfo.manifestUrl)
+                cloudSync?.deleteAddon(syncInfo.manifestUrl)
             }
             _importFeedback.value = ImportFeedbackState(successMessage = "Addon eliminado.")
             refreshAddonCatalogs(resetSkip = true)
@@ -1124,7 +1145,7 @@ class MainViewModel(
             repository.importPlaylistFromUrl(name, url, epgUrl, username, password, userAgent)
                 .onSuccess { playlist ->
                     repository.getPlaylistSyncInfo(playlist.id)?.let { info ->
-                        cloudSync.upsertPlaylist(
+                        cloudSync?.upsertPlaylist(
                             name = info.name,
                             sourceUrl = info.sourceUrl,
                             epgUrl = info.epgUrl,
@@ -1133,7 +1154,11 @@ class MainViewModel(
                         )
                     }
                     _importFeedback.value = ImportFeedbackState(
-                        successMessage = "Lista \"${playlist.name}\" importada (${playlist.channelCount} canales) y guardada en la nube."
+                        successMessage = if (cloudSync != null) {
+                            "Lista \"${playlist.name}\" importada (${playlist.channelCount} canales) y guardada en la nube."
+                        } else {
+                            "Lista \"${playlist.name}\" importada (${playlist.channelCount} canales)."
+                        }
                     )
                 }
                 .onFailure { err ->
@@ -1179,10 +1204,10 @@ class MainViewModel(
             ).onSuccess { playlist ->
                 val updatedSync = repository.getPlaylistSyncInfo(playlist.id)
                 if (prevSync != null && updatedSync != null && !prevSync.sourceUrl.equals(updatedSync.sourceUrl, true)) {
-                    cloudSync.deletePlaylist(prevSync.sourceUrl)
+                    cloudSync?.deletePlaylist(prevSync.sourceUrl)
                 }
                 if (updatedSync != null) {
-                    cloudSync.upsertPlaylist(
+                    cloudSync?.upsertPlaylist(
                         name = updatedSync.name,
                         sourceUrl = updatedSync.sourceUrl,
                         epgUrl = updatedSync.epgUrl,
@@ -1220,7 +1245,7 @@ class MainViewModel(
             val info = repository.getPlaylistSyncInfo(playlistId)
             repository.setPlaylistActive(playlistId, active)
             if (info != null) {
-                cloudSync.updatePlaylistActive(info.sourceUrl, active)
+                cloudSync?.updatePlaylistActive(info.sourceUrl, active)
             }
         }
     }
@@ -1233,7 +1258,7 @@ class MainViewModel(
             }
             repository.deletePlaylist(playlistId)
             if (info != null) {
-                cloudSync.deletePlaylist(info.sourceUrl)
+                cloudSync?.deletePlaylist(info.sourceUrl)
             }
             _importFeedback.value = ImportFeedbackState(successMessage = "Lista eliminada.")
         }
@@ -1266,7 +1291,7 @@ class MainViewModel(
     private data class VodExtraMeta(
         val moviesCount: Int,
         val seriesCount: Int,
-        val musicChannels: List<Channel>,
+        val carousels: List<EditorialCarousel>,
         val liveMatches: List<Channel>
     )
 
@@ -1301,4 +1326,8 @@ class MainViewModel(
         val feedback: ImportFeedbackState,
         val addonSnapshot: AddonSnapshot
     )
+
+    companion object {
+        private val YEAR_REGEX = Regex("""\b(19\d{2}|20\d{2})\b""")
+    }
 }

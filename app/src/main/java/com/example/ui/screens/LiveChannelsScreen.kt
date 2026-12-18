@@ -165,7 +165,11 @@ fun LiveChannelsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                items(displayedChannels, key = { it.channel.id }) { item ->
+                items(
+                    items = displayedChannels,
+                    key = { it.channel.id },
+                    contentType = { "live_channel" }
+                ) { item ->
                     ChannelGridCard(
                         item = item,
                         isActive = item.channel.id == activeChannelId,

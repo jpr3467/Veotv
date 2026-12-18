@@ -65,6 +65,7 @@ import com.example.ui.MainUiState
 import com.example.ui.components.ChannelGridCard
 import com.example.ui.components.ChannelLogoBox
 import com.example.ui.components.LivePillBadge
+import com.example.ui.components.tvFocusOutline
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElevatedNavy
@@ -140,7 +141,11 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(uiState.featuredChannels, key = { it.channel.id }) { item ->
+                        items(
+                            items = uiState.featuredChannels,
+                            key = { it.channel.id },
+                            contentType = { "channel_card" }
+                        ) { item ->
                             ChannelGridCard(
                                 item = item,
                                 isActive = item.channel.id == activeChannelId,
@@ -164,7 +169,11 @@ fun HomeScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(StreamCategory.primaryCategories) { category ->
+                    items(
+                        items = StreamCategory.primaryCategories,
+                        key = { it.name },
+                        contentType = { "category_tile" }
+                    ) { category ->
                         val count = uiState.categoryCounts[category] ?: 0
                         CategoryHighlightTile(
                             category = category,
@@ -194,7 +203,11 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(uiState.watchHistory.take(10), key = { it.channel.id }) { historyItem ->
+                        items(
+                            items = uiState.watchHistory.take(10),
+                            key = { it.channel.id },
+                            contentType = { "recent_pill" }
+                        ) { historyItem ->
                             val channel = historyItem.channel
                             RecentChannelPill(
                                 channel = channel,
@@ -217,7 +230,11 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(uiState.favoriteChannels, key = { it.channel.id }) { item ->
+                        items(
+                            items = uiState.favoriteChannels,
+                            key = { it.channel.id },
+                            contentType = { "channel_card" }
+                        ) { item ->
                             ChannelGridCard(
                                 item = item,
                                 isActive = item.channel.id == activeChannelId,
@@ -240,14 +257,16 @@ private fun MoviesSeriesQuickCard(
     addonCount: Int,
     onClick: () -> Unit
 ) {
+    val cardShape = RoundedCornerShape(18.dp)
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .tvFocusOutline(cardShape)
+            .clip(cardShape)
             .clickable(onClick = onClick)
             .testTag("home_movies_series_card"),
-        shape = RoundedCornerShape(18.dp),
+        shape = cardShape,
         colors = CardDefaults.cardColors(containerColor = ElevatedNavy),
         border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f))
     ) {
@@ -612,13 +631,15 @@ private fun CategoryHighlightTile(
     onClick: () -> Unit
 ) {
     val icon = categoryIcon(category)
+    val tileShape = RoundedCornerShape(16.dp)
     Surface(
         modifier = Modifier
             .width(146.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .tvFocusOutline(tileShape)
+            .clip(tileShape)
             .clickable(onClick = onClick)
             .testTag("home_category_${category.name}"),
-        shape = RoundedCornerShape(16.dp),
+        shape = tileShape,
         color = ElevatedNavy,
         border = BorderStroke(1.dp, NavyOutline)
     ) {
@@ -664,12 +685,14 @@ private fun RecentChannelPill(
     isActive: Boolean,
     onClick: () -> Unit
 ) {
+    val pillShape = RoundedCornerShape(16.dp)
     Surface(
         modifier = Modifier
             .width(196.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .tvFocusOutline(pillShape)
+            .clip(pillShape)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
+        shape = pillShape,
         color = if (isActive) HighlightNavy else ElevatedNavy,
         border = BorderStroke(1.dp, if (isActive) ElectricBlue else NavyOutline)
     ) {

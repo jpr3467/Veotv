@@ -20,13 +20,16 @@ import kotlinx.coroutines.tasks.await
 
 class CloudSyncRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val providedAuth: FirebaseAuth? = null
 ) {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
         )
     )
+
+    private val auth: FirebaseAuth
+        get() = providedAuth ?: Firebase.auth
 
     private fun requireUserId(): String {
         return auth.currentUser?.uid?.takeIf { it.isNotBlank() }

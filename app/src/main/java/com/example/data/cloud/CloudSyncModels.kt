@@ -1,7 +1,9 @@
 package com.example.data.cloud
 
+import android.content.Context
 import android.util.Log
 import androidx.annotation.Keep
+import com.google.firebase.FirebaseApp
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentId
@@ -12,6 +14,13 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+
+object FirebaseAvailability {
+    fun isReady(context: Context): Boolean = runCatching {
+        val appCtx = context.applicationContext
+        FirebaseApp.getApps(appCtx).isNotEmpty() || FirebaseApp.initializeApp(appCtx) != null
+    }.getOrDefault(false)
+}
 
 enum class OperationType(val value: String) {
     CREATE("create"),
@@ -28,7 +37,10 @@ fun handleFirestoreError(exception: Throwable, operationType: OperationType, pat
         ?: causes.firstOrNull { it !is CancellationException }
         ?: exception
 
-    val currentUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+    val currentUser = runCatching {
+        FirebaseApp.getInstance()
+        FirebaseAuth.getInstance().currentUser
+    }.getOrNull()
 
     val providerInfoList = currentUser?.providerData?.map { provider ->
         JSONObject().apply {

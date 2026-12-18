@@ -83,6 +83,7 @@ import com.example.model.InstalledAddon
 import com.example.ui.MainUiState
 import com.example.ui.MoviesSeriesFilter
 import com.example.ui.components.ChannelGridCard
+import com.example.ui.components.tvFocusOutline
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElevatedNavy
@@ -318,7 +319,11 @@ fun MoviesAndSeriesScreen(
                         )
                     }
 
-                    items(uiState.addonCatalogItems, key = { "addon_${it.type}_${it.id}" }) { media ->
+                    items(
+                        items = uiState.addonCatalogItems,
+                        key = { "addon_${it.type}_${it.id}" },
+                        contentType = { "addon_poster" }
+                    ) { media ->
                         AddonPosterCard(
                             media = media,
                             onClick = { onOpenAddonMedia(media) }
@@ -353,7 +358,11 @@ fun MoviesAndSeriesScreen(
                         )
                     }
 
-                    items(uiState.moviesSeriesChannels, key = { "vod_${it.channel.id}" }) { item ->
+                    items(
+                        items = uiState.moviesSeriesChannels,
+                        key = { "vod_${it.channel.id}" },
+                        contentType = { "vod_channel" }
+                    ) { item ->
                         ChannelGridCard(
                             item = item,
                             isActive = item.channel.id == activeChannelId,
@@ -492,12 +501,14 @@ private fun AddonPosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val cardShape = RoundedCornerShape(16.dp)
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(cardShape)
+            .tvFocusOutline(cardShape)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
+        shape = cardShape,
         colors = CardDefaults.cardColors(containerColor = ElevatedNavy),
         border = BorderStroke(1.dp, NavyOutline)
     ) {
@@ -519,7 +530,8 @@ private fun AddonPosterCard(
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
                             .data(media.posterUrl)
-                            .size(400)
+                            .size(240, 360)
+                            .crossfade(false)
                             .build(),
                         contentDescription = media.title,
                         contentScale = ContentScale.Crop,
