@@ -541,7 +541,7 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
             bearerToken = token
         )
 
-        repeat(4) {
+        repeat(6) {
             infoObj = JSONObject(executeGetWithAuth(infoUrl, token))
             val links = infoObj.optJSONArray("links")
             if (links != null && links.length() > 0) {
@@ -556,7 +556,11 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
                     if (downloadUrl.startsWith("http", true)) return downloadUrl
                 }
             }
-            Thread.sleep(900)
+            val status = infoObj.optString("status").lowercase()
+            if (status == "error" || status == "dead" || status == "magnet_error" || status == "virus") {
+                throw IllegalStateException("Real-Debrid marcó este enlace como no disponible ($status).")
+            }
+            Thread.sleep(600)
         }
         throw IllegalStateException("El torrent aún no está en caché de Real-Debrid. Intenta otra fuente.")
     }
@@ -595,8 +599,9 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
                 }
             }
         }
+        val encodedToken = encodeSegment(token)
         val dlJson = executeGetWithAuth(
-            "https://api.torbox.app/v1/api/torrents/requestdl?token=$token&torrent_id=$torrentId&file_id=$fileId&zip_link=false",
+            "https://api.torbox.app/v1/api/torrents/requestdl?token=$encodedToken&torrent_id=$torrentId&file_id=$fileId&zip_link=false",
             token
         )
         val dlUrl = JSONObject(dlJson).optString("data")
@@ -605,8 +610,9 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
     }
 
     private fun resolveAllDebrid(token: String, magnetUri: String, fileIdx: Int?): String {
+        val encodedToken = encodeSegment(token)
         val uploadJson = executePostJson(
-            url = "https://api.alldebrid.com/v4/magnet/upload?agent=VortexTV&apikey=$token",
+            url = "https://api.alldebrid.com/v4/magnet/upload?agent=VortexTV&apikey=$encodedToken",
             body = FormBody.Builder().add("magnets[]", magnetUri).build(),
             bearerToken = null
         )
@@ -614,13 +620,17 @@ class StremioAddonClient(private val okHttpClient: OkHttpClient) {
         val magnetId = magnets?.optJSONObject(0)?.optInt("id", -1) ?: -1
         require(magnetId > 0) { "AllDebrid no aceptó este magnet." }
 
-        val statusJson = executeGet("https://api.alldebrid.com/v4/magnet/status?agent=VortexTV&apikey=$token&id=$magnetId")
-        val links = JSONObject(statusJson).optJSONObject("data")?.optJSONObject("magnets")?.optJSONArray("links")
+        val statusJson = executeGet("https://api.alldebrid.com/v4/magnet/status?agent=VortexTV&apikey=$encodedToken&id=$magnetId")
+        val dataObj = JSONObject(statusJson).optJSONObject("data")
+        // AllDebrid v4 returns "magnets" as an object when id is specified, while v4.1 may return an array
+        val magnetEntry = dataObj?.optJSONObject("magnets")
+            ?: dataObj?.optJSONArray("magnets")?.optJSONObject(0)
+        val links = magnetEntry?.optJSONArray("links")
         val targetIdx = (fileIdx ?: 0).coerceIn(0, ((links?.length() ?: 1) - 1).coerceAtLeast(0))
         val lockedLink = links?.optJSONObject(targetIdx)?.optString("link").orEmpty()
         require(lockedLink.isNotBlank()) { "El torrent no está en caché de AllDebrid todavía." }
 
-        val unlockJson = executeGet("https://api.alldebrid.com/v4/link/unlock?agent=VortexTV&apikey=$token&link=${encodeSegment(lockedLink)}")
+        val unlockJson = executeGet("https://api.alldebrid.com/v4/link/unlock?agent=VortexTV&apikey=$encodedToken&link=${encodeSegment(lockedLink)}")
         val streamUrl = JSONObject(unlockJson).optJSONObject("data")?.optString("link").orEmpty()
         if (streamUrl.startsWith("http", true)) return streamUrl
         throw IllegalStateException("No se pudo desbloquear el enlace en AllDebrid.")

@@ -162,11 +162,36 @@ fun MoviesAndSeriesScreen(
                     onClick = { showManageAddonsSheet = true },
                     modifier = Modifier
                         .height(48.dp)
+                        .tvFocusOutline(RoundedCornerShape(50))
                         .testTag("manage_addons_button"),
                     border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.6f))
                 ) {
                     Text("${uiState.addons.size} Addons", color = ElectricBlue)
                 }
+            }
+
+            val hasBridge = uiState.torrentBridgeConfig.torrServerUrl.startsWith("http", true) ||
+                (uiState.torrentBridgeConfig.debridProvider != DebridProvider.NONE && uiState.torrentBridgeConfig.hasDebridToken)
+            OutlinedButton(
+                onClick = { showBridgeDialog = true },
+                modifier = Modifier
+                    .height(48.dp)
+                    .tvFocusOutline(RoundedCornerShape(50))
+                    .testTag("movies_p2p_bridge_button"),
+                border = BorderStroke(1.dp, if (hasBridge) ElectricBlue else NavyOutline)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = "Configurar P2P / TorrServer / Debrid",
+                    tint = if (hasBridge) ElectricBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = if (hasBridge) "P2P ON" else "P2P",
+                    color = if (hasBridge) ElectricBlue else Color.White,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
 

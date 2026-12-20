@@ -12,28 +12,29 @@ import java.util.concurrent.TimeUnit
 class VortexApplication : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
         val dispatcher = Dispatcher().apply {
-            maxRequests = 24
-            maxRequestsPerHost = 6
+            maxRequests = 40
+            maxRequestsPerHost = 10
         }
         return ImageLoader.Builder(this)
             .allowRgb565(true)
             .crossfade(false)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.22)
+                    .maxSizePercent(0.28)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(96L * 1024L * 1024L)
+                    .maxSizeBytes(160L * 1024L * 1024L)
                     .build()
             }
             .okHttpClient {
                 OkHttpClient.Builder()
                     .dispatcher(dispatcher)
-                    .connectTimeout(8, TimeUnit.SECONDS)
-                    .readTimeout(12, TimeUnit.SECONDS)
+                    .connectTimeout(6, TimeUnit.SECONDS)
+                    .readTimeout(10, TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(true)
                     .build()
             }
             .respectCacheHeaders(false)

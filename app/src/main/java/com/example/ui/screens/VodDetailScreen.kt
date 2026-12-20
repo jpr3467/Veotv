@@ -82,6 +82,7 @@ import com.example.model.VodWatchProgress
 import com.example.ui.VodDetailUiState
 import com.example.ui.components.TorrentBridgeDialog
 import com.example.ui.components.formatVodTimeMs
+import com.example.ui.components.tvFocusOutline
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElevatedNavy
@@ -314,6 +315,7 @@ fun VodDetailScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(52.dp)
+                            .tvFocusOutline(RoundedCornerShape(14.dp))
                             .testTag("vod_continue_watching_button"),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -343,6 +345,7 @@ fun VodDetailScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(50.dp)
+                            .tvFocusOutline(RoundedCornerShape(14.dp))
                             .testTag("vod_primary_play_button"),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -378,6 +381,7 @@ fun VodDetailScreen(
                         onClick = { showAddAddonDialog = true },
                         modifier = Modifier
                             .height(50.dp)
+                            .tvFocusOutline(RoundedCornerShape(14.dp))
                             .testTag("vod_detail_add_addon_button"),
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.6f))
@@ -497,6 +501,7 @@ fun VodDetailScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
                         .clip(RoundedCornerShape(14.dp))
+                        .tvFocusOutline(RoundedCornerShape(14.dp))
                         .clickable { onSelectEpisode(ep) },
                     color = if (isSelected) HighlightNavy else ElevatedNavy,
                     shape = RoundedCornerShape(14.dp),
@@ -662,6 +667,7 @@ fun VodDetailScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .clip(RoundedCornerShape(14.dp))
+                    .tvFocusOutline(RoundedCornerShape(14.dp))
                     .clickable {
                         if (source.isTorrentP2P && !hasActiveBridge) {
                             pendingMagnetSource = source

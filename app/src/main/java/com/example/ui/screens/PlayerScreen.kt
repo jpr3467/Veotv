@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -110,6 +111,7 @@ import com.example.player.AudioLanguagePreference
 import com.example.player.PlaybackProfileSelector
 import com.example.ui.components.tvFocusOutline
 import com.example.player.PlayerUiState
+import com.example.player.VideoQualityPreset
 import com.example.player.VortexPlayerController
 import com.example.ui.components.ChannelListRowCard
 import com.example.ui.components.ChannelLogoBox
@@ -121,6 +123,7 @@ import com.example.ui.theme.ElevatedNavy
 import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.NavyOutline
 import com.example.ui.theme.ObsidianBlack
+import com.example.ui.theme.PrimeCyan
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -621,18 +624,52 @@ private fun VideoStage(
                                     playerState.videoWidth,
                                     playerState.videoHeight
                                 )
+                                val extras = buildString {
+                                    append(resLabel)
+                                    if (playerState.videoCodecLabel.isNotBlank()) {
+                                        append(" • ")
+                                        append(playerState.videoCodecLabel)
+                                    }
+                                    PlaybackProfileSelector.formatBitrateMbps(playerState.videoBitrateBps)?.let { bps ->
+                                        append(" • ")
+                                        append(bps)
+                                    }
+                                }
                                 Surface(
-                                    color = if (is4k) ElectricBlue else ElectricBlue.copy(alpha = 0.25f),
+                                    color = if (is4k) PrimeCyan else PrimeCyan.copy(alpha = 0.22f),
                                     shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text(
-                                        text = resLabel,
+                                        text = extras,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (is4k) ObsidianBlack else ElectricBlue,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        color = if (is4k) ObsidianBlack else PrimeCyan,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                            }
+                            Surface(
+                                onClick = {
+                                    onUserInteraction()
+                                    playerController.cycleQualityPreset()
+                                },
+                                color = ElevatedNavy.copy(alpha = 0.88f),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, PrimeCyan.copy(alpha = 0.65f)),
+                                modifier = Modifier
+                                    .tvFocusOutline(RoundedCornerShape(6.dp))
+                                    .testTag("player_quality_preset_button")
+                            ) {
+                                Text(
+                                    text = playerState.qualityPreset.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
@@ -971,6 +1008,44 @@ private fun AudioAndSubtitleSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            Text(
+                text = "Calidad y tasa de bits",
+                style = MaterialTheme.typography.titleMedium,
+                color = ElectricBlue,
+                fontWeight = FontWeight.Bold
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(VideoQualityPreset.entries) { preset ->
+                    val selected = playerState.qualityPreset == preset
+                    FilterChip(
+                        selected = selected,
+                        onClick = { playerController.setQualityPreset(preset) },
+                        label = { Text(preset.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ElectricBlue,
+                            selectedLabelColor = ObsidianBlack,
+                            containerColor = ElevatedNavy,
+                            labelColor = Color.White
+                        ),
+                        modifier = Modifier.tvFocusOutline(RoundedCornerShape(10.dp))
+                    )
+                }
+            }
+            val liveStats = listOfNotNull(
+                PlaybackProfileSelector.formatVideoResolutionLabel(playerState.videoWidth, playerState.videoHeight),
+                playerState.videoCodecLabel.takeIf { it.isNotBlank() },
+                PlaybackProfileSelector.formatBitrateMbps(playerState.videoBitrateBps)
+            ).joinToString(" • ")
+            if (liveStats.isNotBlank()) {
+                Text(
+                    text = "Reproduciendo: $liveStats",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            HorizontalDivider(color = NavyOutline)
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)

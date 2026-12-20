@@ -71,6 +71,7 @@ import com.example.ui.theme.ElevatedNavy
 import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.NavyOutline
 import com.example.ui.theme.ObsidianBlack
+import com.example.ui.theme.PrimeCyan
 import java.util.Locale
 
 fun formatVodTimeMs(ms: Long): String {
@@ -110,14 +111,14 @@ fun ContinueWatchingVodCard(
 
     Card(
         modifier = modifier
-            .width(176.dp)
+            .width(208.dp)
             .clip(cardShape)
             .tvFocusOutline(cardShape)
             .clickable(onClick = onContinueClick)
             .testTag("continue_watching_card_${progress.mediaKey}"),
         shape = cardShape,
         colors = CardDefaults.cardColors(containerColor = ElevatedNavy),
-        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.55f))
+        border = BorderStroke(1.dp, PrimeCyan.copy(alpha = 0.48f))
     ) {
         Column {
             Box(
@@ -157,8 +158,8 @@ fun ContinueWatchingVodCard(
                 )
                 Surface(
                     shape = CircleShape,
-                    color = ElectricBlue,
-                    modifier = Modifier.size(36.dp)
+                    color = PrimeCyan,
+                    modifier = Modifier.size(38.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -193,11 +194,11 @@ fun ContinueWatchingVodCard(
                 if (progress.durationMs > 0L) {
                     LinearProgressIndicator(
                         progress = { progress.progressFraction.coerceIn(0.03f, 1f) },
-                        color = CrimsonRed,
+                        color = PrimeCyan,
                         trackColor = Color.White.copy(alpha = 0.25f),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(3.dp)
+                            .height(3.5.dp)
                             .align(Alignment.BottomCenter)
                     )
                 }
@@ -255,7 +256,7 @@ fun TorrentBridgeDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Los addons como Torrentio devuelven enlaces P2P (torrent). Conecta tu TorrServer local o una cuenta Debrid para convertirlos en video directo sin lag.",
+                    text = "Reproduce enlaces P2P (torrent) directo en VortexTV usando TorrServer en tu TV/red Wi-Fi o con tu cuenta Debrid (Real-Debrid, TorBox o AllDebrid) para obtener video 4K HTTP sin lag.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -274,6 +275,23 @@ fun TorrentBridgeDialog(
                         .fillMaxWidth()
                         .testTag("torrserver_url_input")
                 )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = torrUrl.trim() == "http://127.0.0.1:8090",
+                        onClick = { torrUrl = "http://127.0.0.1:8090" },
+                        label = { Text("Usar TV local (127.0.0.1:8090)") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ElectricBlue,
+                            selectedLabelColor = ObsidianBlack,
+                            containerColor = ElevatedNavy,
+                            labelColor = Color.White
+                        )
+                    )
+                }
 
                 Text(
                     text = "Proveedor Debrid (opcional)",

@@ -30,6 +30,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
@@ -72,6 +73,18 @@ enum class AudioLanguagePreference(val label: String, val codes: List<String>) {
     ENGLISH("Inglés", listOf("en", "eng", "en-us", "en-gb"))
 }
 
+enum class VideoQualityPreset(
+    val label: String,
+    val maxWidth: Int,
+    val maxHeight: Int,
+    val forceHighestBitrate: Boolean
+) {
+    AUTO_MAX("Máx / 4K", Int.MAX_VALUE, Int.MAX_VALUE, true),
+    FHD_1080P("1080p Alta", 1920, 1080, true),
+    HD_720P("720p Fluido", 1280, 720, false),
+    DATA_SAVER("Ahorro", 854, 480, false)
+}
+
 data class PlayerUiState(
     val activeChannel: Channel? = null,
     val isPlaying: Boolean = false,
@@ -93,6 +106,9 @@ data class PlayerUiState(
     val resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    val videoBitrateBps: Int = 0,
+    val videoCodecLabel: String = "",
+    val qualityPreset: VideoQualityPreset = VideoQualityPreset.AUTO_MAX,
     val errorMessage: String? = null,
     val isFullscreen: Boolean = false,
     val upcomingPrograms: List<EpgProgram> = emptyList(),
@@ -253,6 +269,27 @@ object PlaybackProfileSelector {
         AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
         else -> "Ajustar"
     }
+
+    fun formatBitrateMbps(bitrateBps: Int): String? {
+        if (bitrateBps <= 0) return null
+        return if (bitrateBps >= 1_000_000) {
+            String.format(Locale.US, "%.1f Mbps", bitrateBps / 1_000_000.0)
+        } else {
+            "${(bitrateBps / 1000).coerceAtLeast(1)} kbps"
+        }
+    }
+
+    fun formatCodecShortLabel(mimeType: String?): String? {
+        val lower = mimeType?.lowercase(Locale.ROOT).orEmpty()
+        return when {
+            lower.contains("hevc") || lower.contains("h265") -> "HEVC"
+            lower.contains("av01") || lower.contains("av1") -> "AV1"
+            lower.contains("vp9") -> "VP9"
+            lower.contains("avc") || lower.contains("h264") -> "H.264"
+            lower.contains("dolby-vision") -> "DV"
+            else -> null
+        }
+    }
 }
 
 @OptIn(UnstableApi::class)
@@ -295,6 +332,7 @@ class VortexPlayerController(
     private var retriedForcedHls = false
     private var retriedLiveBehind = false
     private var retriedWithoutTunneling = false
+    private var retried1080pFallback = false
     private var pendingSeekMs = 0L
     private var lastProgressCallbackMs = 0L
 
@@ -306,19 +344,31 @@ class VortexPlayerController(
 
     var onVodProgressUpdate: ((PlayerUiState) -> Unit)? = null
 
+    private val bandwidthMeter by lazy {
+        DefaultBandwidthMeter.Builder(context)
+            .setInitialBitrateEstimate(if (isTvDevice) 24_000_000L else 16_000_000L)
+            .build()
+    }
+
     private val trackSelector by lazy {
         DefaultTrackSelector(context).apply {
             setParameters(
                 buildUponParameters()
-                    .setMaxVideoSize(4096, 2160)
+                    .setMaxVideoSize(VideoQualityPreset.AUTO_MAX.maxWidth, VideoQualityPreset.AUTO_MAX.maxHeight)
                     .setMaxVideoBitrate(Int.MAX_VALUE)
-                    .setForceHighestSupportedBitrate(false)
+                    .setForceHighestSupportedBitrate(true)
                     .setExceedVideoConstraintsIfNecessary(false)
                     .setAllowVideoMixedMimeTypeAdaptiveness(true)
                     .setAllowVideoNonSeamlessAdaptiveness(true)
                     .setAllowAudioMixedMimeTypeAdaptiveness(true)
                     .setAllowAudioMixedDecoderSupportAdaptiveness(true)
                     .setAllowVideoMixedDecoderSupportAdaptiveness(true)
+                    .setPreferredAudioMimeTypes(
+                        MimeTypes.AUDIO_E_AC3_JOC,
+                        MimeTypes.AUDIO_E_AC3,
+                        MimeTypes.AUDIO_AC3,
+                        MimeTypes.AUDIO_AAC
+                    )
                     .setTunnelingEnabled(bufferProfile.enableTunneling)
                     .setPreferredAudioLanguages("es", "spa", "en", "eng")
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -350,6 +400,7 @@ class VortexPlayerController(
 
         ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
+            .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(loadControl)
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -504,6 +555,17 @@ class VortexPlayerController(
                 return
             }
 
+            // If a TV box struggles with a 4K HDR/HEVC profile, automatically step down to 1080p and keep playing smoothly
+            if (stream != null && isDecoderOrFrameError && !retried1080pFallback && _uiState.value.qualityPreset == VideoQualityPreset.AUTO_MAX) {
+                retried1080pFallback = true
+                setQualityPreset(VideoQualityPreset.FHD_1080P)
+                prepareAndPlayInternal(
+                    stream = stream,
+                    forceHls = retriedForcedHls
+                )
+                return
+            }
+
             // Auto-recover if an external subtitle URL failed and broke MergingMediaSource
             if (stream != null && stream.externalSubtitles.isNotEmpty() && !retriedWithoutExternalSubs) {
                 retriedWithoutExternalSubs = true
@@ -577,6 +639,7 @@ class VortexPlayerController(
         retriedForcedHls = false
         retriedLiveBehind = false
         retriedWithoutTunneling = false
+        retried1080pFallback = false
         pendingSeekMs = resumePositionMs.coerceAtLeast(0L)
         lastProgressCallbackMs = System.currentTimeMillis()
 
@@ -723,6 +786,7 @@ class VortexPlayerController(
                         .createMediaSource(mediaItem)
                 else -> {
                     val extractorsFactory = DefaultExtractorsFactory()
+                        .setConstantBitrateSeekingEnabled(true)
                         .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
                         .setTsExtractorFlags(
                             DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
@@ -853,6 +917,25 @@ class VortexPlayerController(
         }
     }
 
+    fun setQualityPreset(preset: VideoQualityPreset) {
+        if (isReleased) return
+        _uiState.update { it.copy(qualityPreset = preset) }
+        runCatching {
+            trackSelector.setParameters(
+                trackSelector.buildUponParameters()
+                    .setMaxVideoSize(preset.maxWidth, preset.maxHeight)
+                    .setMaxVideoBitrate(Int.MAX_VALUE)
+                    .setForceHighestSupportedBitrate(preset.forceHighestBitrate)
+            )
+        }
+    }
+
+    fun cycleQualityPreset() {
+        val entries = VideoQualityPreset.entries
+        val currentIdx = entries.indexOf(_uiState.value.qualityPreset).coerceAtLeast(0)
+        setQualityPreset(entries[(currentIdx + 1) % entries.size])
+    }
+
     fun cyclePlaybackSpeed() {
         if (isReleased) return
         val speeds = listOf(1.0f, 1.25f, 1.5f, 0.75f)
@@ -867,6 +950,8 @@ class VortexPlayerController(
         val audioList = mutableListOf<TrackChoice>()
         val subList = mutableListOf<TrackChoice>()
         var anySubSelected = false
+        var selectedVideoBitrate = 0
+        var selectedVideoCodec = ""
 
         tracks.groups.forEachIndexed { groupIdx, group ->
             when (group.type) {
@@ -905,17 +990,47 @@ class VortexPlayerController(
                         )
                     }
                 }
+                C.TRACK_TYPE_VIDEO -> {
+                    for (i in 0 until group.length) {
+                        if (group.isTrackSelected(i)) {
+                            val format = group.getTrackFormat(i)
+                            val bps = when {
+                                format.bitrate > 0 -> format.bitrate
+                                format.averageBitrate > 0 -> format.averageBitrate
+                                format.peakBitrate > 0 -> format.peakBitrate
+                                else -> 0
+                            }
+                            if (bps > 0) selectedVideoBitrate = bps
+                            PlaybackProfileSelector.formatCodecShortLabel(format.sampleMimeType)?.let {
+                                selectedVideoCodec = it
+                            }
+                        }
+                    }
+                }
             }
         }
 
+        val resolvedBitrate = if (selectedVideoBitrate > 0) {
+            selectedVideoBitrate
+        } else {
+            runCatching { bandwidthMeter.bitrateEstimate.toInt().coerceAtLeast(0) }.getOrDefault(0)
+        }
+
         _uiState.update {
-            if (it.audioTracks == audioList && it.subtitleTracks == subList && it.subtitlesEnabled == anySubSelected) {
+            if (it.audioTracks == audioList &&
+                it.subtitleTracks == subList &&
+                it.subtitlesEnabled == anySubSelected &&
+                it.videoBitrateBps == resolvedBitrate &&
+                it.videoCodecLabel == selectedVideoCodec
+            ) {
                 it
             } else {
                 it.copy(
                     audioTracks = audioList,
                     subtitleTracks = subList,
-                    subtitlesEnabled = anySubSelected
+                    subtitlesEnabled = anySubSelected,
+                    videoBitrateBps = resolvedBitrate,
+                    videoCodecLabel = selectedVideoCodec
                 )
             }
         }
@@ -978,6 +1093,7 @@ class VortexPlayerController(
             retriedForcedHls = false
             retriedLiveBehind = false
             retriedWithoutTunneling = false
+            retried1080pFallback = false
             if (bufferProfile.enableTunneling) {
                 runCatching {
                     trackSelector.setParameters(

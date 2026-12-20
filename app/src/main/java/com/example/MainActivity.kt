@@ -12,6 +12,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -64,6 +67,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.NavigationRail
@@ -121,6 +127,7 @@ import com.example.ui.MainViewModel
 import com.example.ui.components.ChannelInfoBottomSheet
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.PhoneAccountDialog
+import com.example.ui.components.VortexSplashOverlay
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.EpgScreen
 import com.example.ui.screens.FavoritesScreen
@@ -135,6 +142,7 @@ import com.example.ui.screens.VodDetailScreen
 import com.example.ui.screens.signOutFromAccount
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ElectricBlue
+import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.ElevatedNavy
 import com.example.ui.theme.HighlightNavy
 import com.example.ui.theme.MidnightNavy
@@ -144,6 +152,7 @@ import com.example.ui.theme.VortexTVTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -157,7 +166,23 @@ class MainActivity : ComponentActivity() {
             VortexTVTheme {
                 val windowSizeClass = calculateWindowSizeClass(this)
                 val isWide = (windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact) || isTvDevice
-                AppContent(isWideLayout = isWide)
+                var showSplash by rememberSaveable { mutableStateOf(true) }
+                LaunchedEffect(Unit) {
+                    if (showSplash) {
+                        delay(850L)
+                        showSplash = false
+                    }
+                }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    AppContent(isWideLayout = isWide)
+                    AnimatedVisibility(
+                        visible = showSplash,
+                        enter = fadeIn(animationSpec = tween(150)),
+                        exit = fadeOut(animationSpec = tween(260))
+                    ) {
+                        VortexSplashOverlay()
+                    }
+                }
             }
         }
     }
@@ -264,7 +289,7 @@ fun VortexTvApp(
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val isTvDevice = viewModel.playerController.isTvDevice
 
     var pendingFileCallback by remember { mutableStateOf<((Uri, String) -> Unit)?>(null) }
     var showPhoneAccountDialog by remember { mutableStateOf(false) }
@@ -527,7 +552,7 @@ fun VortexTvApp(
                                         onClick = {
                                             coroutineScope.launch { drawerState.close() }
                                             signOutFromAccount(
-                                                credentialManager = credentialManager,
+                                                credentialManager = CredentialManager.create(context),
                                                 scope = coroutineScope,
                                                 onBeforeSignOut = {
                                                     viewModel.playerController.stopPlayback()
@@ -813,14 +838,62 @@ fun VortexTvApp(
                 }
             },
             bottomBar = {
-                if (!isPlayerFullscreen && currentRoute != AppDestination.PLAYER.route && playerState.activeChannel != null) {
-                    Box(modifier = Modifier.navigationBarsPadding()) {
-                        MiniPlayerBar(
-                            playerState = playerState,
-                            onExpandPlayer = { navigateTo(AppDestination.PLAYER) },
-                            onTogglePlayPause = { viewModel.playerController.togglePlayPause() },
-                            onClosePlayer = { viewModel.playerController.stopPlayback() }
-                        )
+                if (!isPlayerFullscreen && currentRoute != AppDestination.PLAYER.route) {
+                    Column(modifier = Modifier.navigationBarsPadding()) {
+                        if (playerState.activeChannel != null) {
+                            MiniPlayerBar(
+                                playerState = playerState,
+                                onExpandPlayer = { navigateTo(AppDestination.PLAYER) },
+                                onTogglePlayPause = { viewModel.playerController.togglePlayPause() },
+                                onClosePlayer = { viewModel.playerController.stopPlayback() }
+                            )
+                        }
+                        if (!isWideLayout && !isImmersiveRoute) {
+                            val mobileItems = remember {
+                                listOf(
+                                    Triple(AppDestination.HOME, Icons.Filled.Home, "Inicio"),
+                                    Triple(AppDestination.MOVIES_SERIES, Icons.Filled.Movie, "Catálogo"),
+                                    Triple(AppDestination.LIVE_CHANNELS, Icons.Filled.LiveTv, "En Vivo"),
+                                    Triple(AppDestination.SEARCH, Icons.Filled.Search, "Buscar"),
+                                    Triple(AppDestination.PLAYLISTS, Icons.Filled.PlaylistPlay, "Listas")
+                                )
+                            }
+                            NavigationBar(
+                                containerColor = MidnightNavy.copy(alpha = 0.96f),
+                                contentColor = Color.White,
+                                tonalElevation = 0.dp
+                            ) {
+                                mobileItems.forEach { (dest, icon, shortLabel) ->
+                                    val selected = currentRoute == dest.route
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { navigateTo(dest) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = icon,
+                                                contentDescription = dest.label,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = shortLabel,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = Color.White,
+                                            selectedTextColor = ElectricBlueBright,
+                                            indicatorColor = ElectricBlue.copy(alpha = 0.28f),
+                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                        ),
+                                        modifier = Modifier.testTag("bottom_nav_${dest.route}")
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -833,29 +906,86 @@ fun VortexTvApp(
                 if (isWideLayout && !isPlayerFullscreen) {
                     NavigationRail(
                         containerColor = MidnightNavy,
-                        contentColor = Color.White
-                    ) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        drawerItems.forEach { item ->
-                            val selected = currentRoute == item.destination.route
-                            NavigationRailItem(
-                                selected = selected,
-                                onClick = { navigateTo(item.destination) },
-                                icon = {
-                                    Icon(
-                                        imageVector = item.icon,
-                                        contentDescription = item.destination.label
-                                    )
-                                },
-                                label = { Text(item.destination.label, maxLines = 1) },
-                                colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = ElectricBlue,
-                                    selectedTextColor = ElectricBlue,
-                                    indicatorColor = HighlightNavy,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                        contentColor = Color.White,
+                        header = {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_vortextv_icon),
+                                contentDescription = "VortexTV",
+                                modifier = Modifier
+                                    .padding(top = 6.dp, bottom = 4.dp)
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                             )
+                        }
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            drawerItems.forEach { item ->
+                                val selected = currentRoute == item.destination.route
+                                val shortLabel = when (item.destination) {
+                                    AppDestination.MOVIES_SERIES -> "Catálogo"
+                                    AppDestination.LIVE_CHANNELS -> "En Vivo"
+                                    AppDestination.PLAYLISTS -> "Listas"
+                                    else -> item.destination.label
+                                }
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { navigateTo(item.destination) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = item.icon,
+                                            contentDescription = item.destination.label,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = shortLabel,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    colors = NavigationRailItemDefaults.colors(
+                                        selectedIconColor = Color.White,
+                                        selectedTextColor = ElectricBlueBright,
+                                        indicatorColor = ElectricBlue.copy(alpha = 0.30f),
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    modifier = Modifier.testTag("rail_nav_${item.destination.route}")
+                                )
+                            }
+                            Spacer(modifier = Modifier.weight(1f, fill = true))
+                            if (!isSignedIn) {
+                                NavigationRailItem(
+                                    selected = false,
+                                    onClick = { showPhoneAccountDialog = true },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.AccountCircle,
+                                            contentDescription = "Cuenta",
+                                            tint = if (uiState.phoneAccount != null) ElectricBlue else CrimsonRed,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "Cuenta",
+                                            maxLines = 1,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .padding(bottom = 8.dp)
+                                        .testTag("rail_nav_account")
+                                )
+                            }
                         }
                     }
                 }
@@ -863,8 +993,12 @@ fun VortexTvApp(
                 NavHost(
                     navController = navController,
                     startDestination = AppDestination.HOME.route,
-                    enterTransition = { fadeIn(animationSpec = tween(130)) },
-                    exitTransition = { fadeOut(animationSpec = tween(100)) },
+                    enterTransition = {
+                        if (isTvDevice) EnterTransition.None else fadeIn(animationSpec = tween(90))
+                    },
+                    exitTransition = {
+                        if (isTvDevice) ExitTransition.None else fadeOut(animationSpec = tween(70))
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxSize()
@@ -907,6 +1041,13 @@ fun VortexTvApp(
                                     },
                                     onOpenPlayer = { navigateTo(AppDestination.PLAYER) }
                                 )
+                            },
+                            onOpenAddonMedia = { media ->
+                                viewModel.openVodFromAddon(media) {
+                                    navController.navigate(AppDestination.VOD_DETAIL.route) {
+                                        launchSingleTop = true
+                                    }
+                                }
                             },
                             onRemoveVodProgress = viewModel::deleteVodWatchHistoryItem
                         )
@@ -1160,10 +1301,12 @@ fun VortexTvApp(
 
 private fun resolveFileName(context: Context, uri: Uri): String {
     var name = "lista.m3u"
-    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-        if (idx >= 0 && cursor.moveToFirst()) {
-            name = cursor.getString(idx) ?: name
+    runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) {
+                name = cursor.getString(idx) ?: name
+            }
         }
     }
     return name

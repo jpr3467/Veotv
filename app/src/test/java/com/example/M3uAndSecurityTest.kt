@@ -289,6 +289,14 @@ class M3uAndSecurityTest {
         assertEquals("1080p FHD", com.example.player.PlaybackProfileSelector.formatVideoResolutionLabel(1920, 1080))
         assertEquals("720p HD", com.example.player.PlaybackProfileSelector.formatVideoResolutionLabel(1280, 720))
         assertEquals(null, com.example.player.PlaybackProfileSelector.formatVideoResolutionLabel(0, 0))
+        assertEquals("18.4 Mbps", com.example.player.PlaybackProfileSelector.formatBitrateMbps(18_400_000))
+        assertEquals("850 kbps", com.example.player.PlaybackProfileSelector.formatBitrateMbps(850_000))
+        assertEquals(null, com.example.player.PlaybackProfileSelector.formatBitrateMbps(0))
+        assertEquals("HEVC", com.example.player.PlaybackProfileSelector.formatCodecShortLabel("video/hevc"))
+        assertEquals("AV1", com.example.player.PlaybackProfileSelector.formatCodecShortLabel("video/av01"))
+        assertEquals("H.264", com.example.player.PlaybackProfileSelector.formatCodecShortLabel("video/avc"))
+        assertTrue(com.example.player.VideoQualityPreset.AUTO_MAX.forceHighestBitrate)
+        assertEquals(1920, com.example.player.VideoQualityPreset.FHD_1080P.maxWidth)
     }
 }
 

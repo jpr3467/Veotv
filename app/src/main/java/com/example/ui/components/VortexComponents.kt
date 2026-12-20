@@ -88,7 +88,9 @@ fun Modifier.tvFocusOutline(shape: Shape): Modifier = composed {
         .onFocusChanged { isFocused = it.isFocused }
         .then(
             if (isFocused) {
-                Modifier.border(width = 2.dp, color = ElectricBlue, shape = shape)
+                Modifier
+                    .border(width = 4.dp, color = ElectricBlue.copy(alpha = 0.78f), shape = shape)
+                    .border(width = 2.dp, color = Color.White, shape = shape)
             } else {
                 Modifier
             }

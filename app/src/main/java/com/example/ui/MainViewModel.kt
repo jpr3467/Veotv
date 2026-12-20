@@ -310,6 +310,8 @@ class MainViewModel(
         val filters = extra.filters
         val now = System.currentTimeMillis()
         fun enrichList(list: List<Channel>): List<ChannelWithEpg> {
+            if (list.isEmpty()) return emptyList()
+            if (epgGrouped.isEmpty()) return list.map { ChannelWithEpg(channel = it) }
             return list.map { ch ->
                 val key = ch.tvgId.ifBlank { ch.tvgName.ifBlank { ch.name } }.lowercase()
                 val progs = epgGrouped[key].orEmpty()
@@ -373,14 +375,17 @@ class MainViewModel(
         playerController.onVodProgressUpdate = { snap ->
             persistVodProgressFromSnapshot(snap)
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             phoneAccountRepo.loadInitialSession()
         }
         if (currentUserId.isNotBlank() && cloudSync != null) {
-            syncWithCloud(showFeedback = false)
+            viewModelScope.launch {
+                kotlinx.coroutines.delay(550)
+                syncWithCloud(showFeedback = false)
+            }
         }
         viewModelScope.launch {
-            kotlinx.coroutines.delay(180)
+            kotlinx.coroutines.delay(650)
             refreshAddonCatalogs(resetSkip = true)
         }
     }

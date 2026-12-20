@@ -112,6 +112,7 @@ import com.example.ui.theme.HighlightNavy
 import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.NavyOutline
 import com.example.ui.theme.ObsidianBlack
+import com.example.ui.theme.PrimeCyan
 import java.util.Locale
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -515,18 +516,52 @@ private fun CinemaVideoStage(
                                     playerState.videoWidth,
                                     playerState.videoHeight
                                 )
+                                val extras = buildString {
+                                    append(resLabel)
+                                    if (playerState.videoCodecLabel.isNotBlank()) {
+                                        append(" • ")
+                                        append(playerState.videoCodecLabel)
+                                    }
+                                    PlaybackProfileSelector.formatBitrateMbps(playerState.videoBitrateBps)?.let { bps ->
+                                        append(" • ")
+                                        append(bps)
+                                    }
+                                }
                                 Surface(
-                                    color = if (is4k) ElectricBlue else ElectricBlue.copy(alpha = 0.22f),
+                                    color = if (is4k) PrimeCyan else PrimeCyan.copy(alpha = 0.22f),
                                     shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text(
-                                        text = resLabel,
+                                        text = extras,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (is4k) ObsidianBlack else ElectricBlue,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        color = if (is4k) ObsidianBlack else PrimeCyan,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                            }
+                            Surface(
+                                onClick = {
+                                    onUserInteraction()
+                                    playerController.cycleQualityPreset()
+                                },
+                                color = ElevatedNavy.copy(alpha = 0.88f),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, PrimeCyan.copy(alpha = 0.65f)),
+                                modifier = Modifier
+                                    .tvFocusOutline(RoundedCornerShape(6.dp))
+                                    .testTag("vod_player_quality_preset_button")
+                            ) {
+                                Text(
+                                    text = playerState.qualityPreset.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    maxLines = 1
+                                )
                             }
                             val sub = playerState.seasonEpisodeLabel.ifBlank { playerState.sourceLabel }
                             if (sub.isNotBlank()) {
