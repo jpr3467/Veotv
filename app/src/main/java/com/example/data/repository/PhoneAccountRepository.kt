@@ -33,7 +33,7 @@ class PhoneAccountRepository(
     context: Context,
     private val iptvRepository: IptvRepository,
     private val database: VortexDatabase = VortexDatabase.getInstance(context),
-    private val cipher: CredentialCipher = KeystoreCredentialCipher()
+    private val cipher: CredentialCipher = KeystoreCredentialCipher(context)
 ) {
     private val accountDao = database.phoneAccountDao()
     private val prefs = context.getSharedPreferences("vortex_phone_account_prefs", Context.MODE_PRIVATE)

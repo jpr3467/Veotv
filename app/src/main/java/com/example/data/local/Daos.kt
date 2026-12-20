@@ -41,6 +41,12 @@ interface PlaylistDao {
     @Update
     suspend fun updatePlaylist(playlist: PlaylistEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    fun insertPlaylistBlocking(playlist: PlaylistEntity): Long
+
+    @Update
+    fun updatePlaylistBlocking(playlist: PlaylistEntity)
+
     @Query("DELETE FROM playlists WHERE id = :id")
     suspend fun deletePlaylistById(id: Long)
 
@@ -222,32 +228,41 @@ interface ChannelDao {
     @Query("SELECT * FROM channels WHERE playlistId = :playlistId")
     suspend fun getChannelsByPlaylist(playlistId: Long): List<ChannelEntity>
 
+    @Query("SELECT LOWER(name) FROM channels WHERE playlistId = :playlistId AND isFavorite = 1")
+    fun getFavoriteChannelNamesByPlaylistBlocking(playlistId: Long): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertChannels(channels: List<ChannelEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    fun insertChannelsBlocking(channels: List<ChannelEntity>)
+
     @Query("DELETE FROM channels WHERE playlistId = :playlistId")
     suspend fun deleteChannelsByPlaylist(playlistId: Long)
+
+    @Query("DELETE FROM channels WHERE playlistId = :playlistId")
+    fun deleteChannelsByPlaylistBlocking(playlistId: Long)
 
     @Query("UPDATE channels SET isFavorite = :favorite WHERE id = :channelId")
     suspend fun setFavorite(channelId: Long, favorite: Boolean)
 
     @Transaction
     suspend fun replaceChannelsForPlaylist(playlistId: Long, newChannels: List<ChannelEntity>) {
-        val existingFavorites = getChannelsByPlaylist(playlistId)
-            .filter { it.isFavorite }
-            .map { it.name.lowercase() }
-            .toSet()
-
-        deleteChannelsByPlaylist(playlistId)
-        val merged = newChannels.map { channel ->
-            if (existingFavorites.contains(channel.name.lowercase())) {
-                channel.copy(isFavorite = true)
-            } else {
-                channel
+        val existingFavorites = getFavoriteChannelNamesByPlaylistBlocking(playlistId).toHashSet()
+        deleteChannelsByPlaylistBlocking(playlistId)
+        val merged = if (existingFavorites.isEmpty()) {
+            newChannels
+        } else {
+            newChannels.map { channel ->
+                if (existingFavorites.contains(channel.name.lowercase())) {
+                    channel.copy(isFavorite = true)
+                } else {
+                    channel
+                }
             }
         }
-        merged.chunked(1000).forEach { batch ->
-            insertChannels(batch)
+        merged.chunked(2000).forEach { batch ->
+            insertChannelsBlocking(batch)
         }
     }
 }

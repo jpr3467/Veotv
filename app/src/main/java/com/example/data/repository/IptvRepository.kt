@@ -54,8 +54,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.util.EnumSet
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -99,7 +103,7 @@ data class SyncableAddon(
 class IptvRepository(
     private val context: Context,
     private val database: VortexDatabase = VortexDatabase.getInstance(context),
-    private val cipher: CredentialCipher = KeystoreCredentialCipher(),
+    private val cipher: CredentialCipher = KeystoreCredentialCipher(context),
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -107,6 +111,18 @@ class IptvRepository(
         .followSslRedirects(true)
         .build()
 ) {
+    private val playlistDownloadClient: OkHttpClient = okHttpClient.newBuilder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+    private val priorityCategories: Set<StreamCategory> = EnumSet.of(
+        StreamCategory.NACIONALES,
+        StreamCategory.DEPORTES,
+        StreamCategory.NOTICIAS,
+        StreamCategory.PELICULAS
+    )
     private val playlistDao: PlaylistDao = database.playlistDao()
     private val channelDao: ChannelDao = database.channelDao()
     private val epgDao: EpgDao = database.epgDao()
@@ -814,7 +830,8 @@ class IptvRepository(
         epgUrl: String? = null,
         username: String = "",
         password: String = "",
-        userAgent: String = ""
+        userAgent: String = "",
+        onProgress: ((String) -> Unit)? = null
     ): Result<Playlist> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanUrl = url.trim()
@@ -823,36 +840,48 @@ class IptvRepository(
             }
 
             val headers = buildRequestHeaders(username, password, userAgent)
-            val parsed = downloadAndParseM3u(cleanUrl, headers, name.ifBlank { "Lista IPTV" })
-            require(parsed.channels.isNotEmpty()) {
-                "No se encontraron canales válidos en la lista M3U/M3U8."
+            val fallbackName = name.ifBlank { "Lista IPTV" }
+            val tempFile = File(context.cacheDir, "m3u_dl_${UUID.randomUUID()}.m3u")
+            try {
+                onProgress?.invoke("Descargando lista M3U...")
+                downloadPlaylistToFile(cleanUrl, headers, tempFile, onProgress)
+
+                val now = System.currentTimeMillis()
+                val explicitEpg = epgUrl?.trim()?.takeIf { it.isNotEmpty() }
+                val baseEntity = PlaylistEntity(
+                    name = name.trim().ifEmpty { derivePlaylistNameFromUrl(cleanUrl) },
+                    sourceType = PlaylistSourceType.URL.name,
+                    maskedSource = UrlCredentialSanitizer.maskUrlForDisplay(cleanUrl),
+                    encryptedSource = cipher.encrypt(cleanUrl),
+                    encryptedUsername = cipher.encrypt(username.trim()),
+                    encryptedPassword = cipher.encrypt(password),
+                    encryptedCustomHeaders = cipher.encrypt(encodeHeaders(headers)),
+                    epgUrl = explicitEpg,
+                    channelCount = 0,
+                    lastUpdatedMillis = now,
+                    isActive = true
+                )
+
+                val (savedEntity, resolvedEpg) = streamFileIntoPlaylist(
+                    file = tempFile,
+                    sourceUrlHint = cleanUrl,
+                    fallbackTitle = fallbackName,
+                    existingPlaylist = null,
+                    newPlaylistEntity = baseEntity,
+                    explicitEpgUrl = explicitEpg,
+                    emptyErrorMessage = "No se encontraron canales válidos en la lista M3U/M3U8.",
+                    onProgress = onProgress
+                )
+
+                if (!resolvedEpg.isNullOrBlank()) {
+                    onProgress?.invoke("Actualizando guía EPG...")
+                    runCatching { downloadAndStoreEpg(savedEntity.id, resolvedEpg, headers) }
+                }
+
+                savedEntity.toDomain()
+            } finally {
+                runCatching { tempFile.delete() }
             }
-
-            val resolvedEpg = epgUrl?.trim()?.takeIf { it.isNotEmpty() } ?: parsed.detectedEpgUrl
-            val now = System.currentTimeMillis()
-            val entity = PlaylistEntity(
-                name = name.trim().ifEmpty { derivePlaylistNameFromUrl(cleanUrl) },
-                sourceType = PlaylistSourceType.URL.name,
-                maskedSource = UrlCredentialSanitizer.maskUrlForDisplay(cleanUrl),
-                encryptedSource = cipher.encrypt(cleanUrl),
-                encryptedUsername = cipher.encrypt(username.trim()),
-                encryptedPassword = cipher.encrypt(password),
-                encryptedCustomHeaders = cipher.encrypt(encodeHeaders(headers)),
-                epgUrl = resolvedEpg,
-                channelCount = parsed.channels.size,
-                lastUpdatedMillis = now,
-                isActive = true
-            )
-
-            val playlistId = playlistDao.insertPlaylist(entity)
-            val channelEntities = parsed.toChannelEntities(playlistId, cipher)
-            channelDao.replaceChannelsForPlaylist(playlistId, channelEntities)
-
-            if (!resolvedEpg.isNullOrBlank()) {
-                runCatching { downloadAndStoreEpg(playlistId, resolvedEpg, headers) }
-            }
-
-            entity.copy(id = playlistId).toDomain()
         }
     }
 
@@ -860,48 +889,53 @@ class IptvRepository(
         name: String,
         uri: Uri,
         displayFileName: String,
-        epgUrl: String? = null
+        epgUrl: String? = null,
+        onProgress: ((String) -> Unit)? = null
     ): Result<Playlist> = withContext(Dispatchers.IO) {
         runCatching {
             val playlistsDir = File(context.filesDir, "playlists").apply { mkdirs() }
             val localFile = File(playlistsDir, "${UUID.randomUUID()}.m3u")
+            try {
+                onProgress?.invoke("Leyendo archivo $displayFileName...")
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    copyStreamWithProgress(input, localFile, "Leyendo archivo", onProgress)
+                } ?: throw IllegalStateException("No se pudo leer el archivo seleccionado.")
 
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                localFile.outputStream().use { output ->
-                    input.copyTo(output)
+                val now = System.currentTimeMillis()
+                val explicitEpg = epgUrl?.trim()?.takeIf { it.isNotEmpty() }
+                val fallbackName = name.ifBlank { displayFileName }
+                val baseEntity = PlaylistEntity(
+                    name = name.trim().ifEmpty { displayFileName.substringBeforeLast('.') },
+                    sourceType = PlaylistSourceType.LOCAL_FILE.name,
+                    maskedSource = displayFileName,
+                    encryptedSource = cipher.encrypt(localFile.absolutePath),
+                    epgUrl = explicitEpg,
+                    channelCount = 0,
+                    lastUpdatedMillis = now,
+                    isActive = true
+                )
+
+                val (savedEntity, resolvedEpg) = streamFileIntoPlaylist(
+                    file = localFile,
+                    sourceUrlHint = null,
+                    fallbackTitle = fallbackName,
+                    existingPlaylist = null,
+                    newPlaylistEntity = baseEntity,
+                    explicitEpgUrl = explicitEpg,
+                    emptyErrorMessage = "El archivo no contiene canales M3U/M3U8 válidos.",
+                    onProgress = onProgress
+                )
+
+                if (!resolvedEpg.isNullOrBlank()) {
+                    onProgress?.invoke("Actualizando guía EPG...")
+                    runCatching { downloadAndStoreEpg(savedEntity.id, resolvedEpg, emptyMap()) }
                 }
-            } ?: throw IllegalStateException("No se pudo leer el archivo seleccionado.")
 
-            val parsed = FileInputStream(localFile).use { stream ->
-                M3uParser.parse(stream, sourceUrlHint = null, fallbackTitle = name.ifBlank { displayFileName })
+                savedEntity.toDomain()
+            } catch (err: Throwable) {
+                runCatching { localFile.delete() }
+                throw err
             }
-            require(parsed.channels.isNotEmpty()) {
-                localFile.delete()
-                "El archivo no contiene canales M3U/M3U8 válidos."
-            }
-
-            val resolvedEpg = epgUrl?.trim()?.takeIf { it.isNotEmpty() } ?: parsed.detectedEpgUrl
-            val now = System.currentTimeMillis()
-            val entity = PlaylistEntity(
-                name = name.trim().ifEmpty { displayFileName.substringBeforeLast('.') },
-                sourceType = PlaylistSourceType.LOCAL_FILE.name,
-                maskedSource = displayFileName,
-                encryptedSource = cipher.encrypt(localFile.absolutePath),
-                epgUrl = resolvedEpg,
-                channelCount = parsed.channels.size,
-                lastUpdatedMillis = now,
-                isActive = true
-            )
-
-            val playlistId = playlistDao.insertPlaylist(entity)
-            val channelEntities = parsed.toChannelEntities(playlistId, cipher)
-            channelDao.replaceChannelsForPlaylist(playlistId, channelEntities)
-
-            if (!resolvedEpg.isNullOrBlank()) {
-                runCatching { downloadAndStoreEpg(playlistId, resolvedEpg, emptyMap()) }
-            }
-
-            entity.copy(id = playlistId).toDomain()
         }
     }
 
@@ -913,7 +947,8 @@ class IptvRepository(
         newUsername: String?,
         newPassword: String?,
         newUserAgent: String?,
-        clearCredentials: Boolean = false
+        clearCredentials: Boolean = false,
+        onProgress: ((String) -> Unit)? = null
     ): Result<Playlist> = withContext(Dispatchers.IO) {
         runCatching {
             val existing = playlistDao.getPlaylistById(playlistId)
@@ -961,10 +996,22 @@ class IptvRepository(
             playlistDao.updatePlaylist(updatedEntity)
 
             if (isUrl && !newUrlOrPath.isNullOrBlank() && !newUrlOrPath.contains("••••")) {
-                val parsed = downloadAndParseM3u(resolvedSource, headers, updatedEntity.name)
-                if (parsed.channels.isNotEmpty()) {
-                    channelDao.replaceChannelsForPlaylist(playlistId, parsed.toChannelEntities(playlistId, cipher))
-                    playlistDao.updatePlaylist(updatedEntity.copy(channelCount = parsed.channels.size))
+                val tempFile = File(context.cacheDir, "m3u_upd_${UUID.randomUUID()}.m3u")
+                try {
+                    onProgress?.invoke("Descargando lista actualizada...")
+                    downloadPlaylistToFile(resolvedSource, headers, tempFile, onProgress)
+                    streamFileIntoPlaylist(
+                        file = tempFile,
+                        sourceUrlHint = resolvedSource,
+                        fallbackTitle = updatedEntity.name,
+                        existingPlaylist = updatedEntity,
+                        newPlaylistEntity = null,
+                        explicitEpgUrl = updatedEntity.epgUrl,
+                        emptyErrorMessage = "La nueva URL no contiene canales válidos.",
+                        onProgress = onProgress
+                    )
+                } finally {
+                    runCatching { tempFile.delete() }
                 }
             }
 
@@ -978,40 +1025,55 @@ class IptvRepository(
         }
     }
 
-    suspend fun refreshPlaylist(playlistId: Long): Result<Int> = withContext(Dispatchers.IO) {
+    suspend fun refreshPlaylist(
+        playlistId: Long,
+        onProgress: ((String) -> Unit)? = null
+    ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val existing = playlistDao.getPlaylistById(playlistId)
                 ?: throw IllegalArgumentException("Lista no encontrada.")
             val source = cipher.decrypt(existing.encryptedSource)
             val headers = decodeHeaders(cipher.decrypt(existing.encryptedCustomHeaders))
 
-            val parsed = if (existing.sourceType == PlaylistSourceType.URL.name) {
-                downloadAndParseM3u(source, headers, existing.name)
+            val tempFile: File?
+            val fileToParse: File
+            val sourceHint: String?
+            if (existing.sourceType == PlaylistSourceType.URL.name) {
+                val downloaded = File(context.cacheDir, "m3u_ref_${UUID.randomUUID()}.m3u")
+                tempFile = downloaded
+                sourceHint = source
+                onProgress?.invoke("Descargando lista M3U...")
+                downloadPlaylistToFile(source, headers, downloaded, onProgress)
+                fileToParse = downloaded
             } else {
-                val file = File(source)
-                require(file.exists()) { "El archivo local guardado ya no está disponible." }
-                FileInputStream(file).use { M3uParser.parse(it, null, existing.name) }
+                tempFile = null
+                sourceHint = null
+                val local = File(source)
+                require(local.exists()) { "El archivo local guardado ya no está disponible." }
+                fileToParse = local
             }
 
-            require(parsed.channels.isNotEmpty()) {
-                "La lista actualizada no devolvió canales válidos."
-            }
-
-            channelDao.replaceChannelsForPlaylist(playlistId, parsed.toChannelEntities(playlistId, cipher))
-            val resolvedEpg = existing.epgUrl ?: parsed.detectedEpgUrl
-            playlistDao.updatePlaylist(
-                existing.copy(
-                    epgUrl = resolvedEpg,
-                    channelCount = parsed.channels.size,
-                    lastUpdatedMillis = System.currentTimeMillis()
+            try {
+                val (savedEntity, resolvedEpg) = streamFileIntoPlaylist(
+                    file = fileToParse,
+                    sourceUrlHint = sourceHint,
+                    fallbackTitle = existing.name,
+                    existingPlaylist = existing,
+                    newPlaylistEntity = null,
+                    explicitEpgUrl = existing.epgUrl,
+                    emptyErrorMessage = "La lista actualizada no devolvió canales válidos.",
+                    onProgress = onProgress
                 )
-            )
 
-            if (!resolvedEpg.isNullOrBlank()) {
-                runCatching { downloadAndStoreEpg(playlistId, resolvedEpg, headers) }
+                if (!resolvedEpg.isNullOrBlank()) {
+                    onProgress?.invoke("Actualizando guía EPG...")
+                    runCatching { downloadAndStoreEpg(savedEntity.id, resolvedEpg, headers) }
+                }
+
+                savedEntity.channelCount
+            } finally {
+                tempFile?.let { runCatching { it.delete() } }
             }
-
-            parsed.channels.size
         }
     }
 
@@ -1089,22 +1151,144 @@ class IptvRepository(
         epgDao.getUpcomingForChannel(key, System.currentTimeMillis()).map { it.toDomain() }
     }
 
-    private fun downloadAndParseM3u(
+    private fun downloadPlaylistToFile(
         url: String,
         headers: Map<String, String>,
-        fallbackName: String
-    ): ParsedM3uPlaylist {
+        destination: File,
+        onProgress: ((String) -> Unit)?
+    ) {
         val reqBuilder = Request.Builder().url(url)
         HttpHeaderSanitizer.sanitizeHeaders(headers).forEach { (k, v) -> reqBuilder.header(k, v) }
-        okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+        playlistDownloadClient.newCall(reqBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("Error del servidor (${response.code}) al descargar la lista.")
             }
             val body = response.body ?: throw IllegalStateException("Respuesta vacía del servidor.")
-            return body.byteStream().use { stream ->
-                M3uParser.parse(stream, sourceUrlHint = url, fallbackTitle = fallbackName)
+            body.byteStream().use { input ->
+                copyStreamWithProgress(input, destination, "Descargando lista M3U", onProgress)
             }
         }
+    }
+
+    private fun copyStreamWithProgress(
+        input: InputStream,
+        destination: File,
+        prefix: String,
+        onProgress: ((String) -> Unit)?
+    ) {
+        val buffer = ByteArray(64 * 1024)
+        var totalBytes = 0L
+        var lastReportAt = 0L
+        FileOutputStream(destination).use { output ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                output.write(buffer, 0, read)
+                totalBytes += read
+                val now = System.currentTimeMillis()
+                if (onProgress != null && now - lastReportAt >= 280L) {
+                    lastReportAt = now
+                    val mb = totalBytes / (1024.0 * 1024.0)
+                    onProgress(String.format(java.util.Locale.US, "%s... %.1f MB", prefix, mb))
+                }
+            }
+            output.flush()
+        }
+    }
+
+    private fun streamFileIntoPlaylist(
+        file: File,
+        sourceUrlHint: String?,
+        fallbackTitle: String,
+        existingPlaylist: PlaylistEntity?,
+        newPlaylistEntity: PlaylistEntity?,
+        explicitEpgUrl: String?,
+        emptyErrorMessage: String,
+        onProgress: ((String) -> Unit)?
+    ): Pair<PlaylistEntity, String?> {
+        var finalEntity: PlaylistEntity? = null
+        var resolvedEpg: String? = null
+        var processed = 0
+        var lastReportAt = 0L
+        onProgress?.invoke("Procesando canales M3U...")
+
+        database.runInTransaction {
+            val playlistId: Long
+            val existingFavorites: HashSet<String>
+            if (existingPlaylist != null) {
+                playlistId = existingPlaylist.id
+                existingFavorites = channelDao.getFavoriteChannelNamesByPlaylistBlocking(playlistId).toHashSet()
+                channelDao.deleteChannelsByPlaylistBlocking(playlistId)
+            } else {
+                val entityToInsert = checkNotNull(newPlaylistEntity)
+                playlistId = playlistDao.insertPlaylistBlocking(entityToInsert)
+                existingFavorites = HashSet()
+            }
+
+            val summary = BufferedInputStream(FileInputStream(file), 64 * 1024).use { stream ->
+                M3uParser.parseStreaming(
+                    inputStream = stream,
+                    sourceUrlHint = sourceUrlHint,
+                    fallbackTitle = fallbackTitle,
+                    batchSize = M3uParser.DEFAULT_STREAM_BATCH_SIZE
+                ) { batch ->
+                    val entities = ArrayList<ChannelEntity>(batch.size)
+                    for (i in batch.indices) {
+                        val ch = batch[i]
+                        val sortOrder = processed + i
+                        val hasLogo = ch.logoUrl.isNotBlank()
+                        val isPriorityCategory = priorityCategories.contains(ch.category)
+                        val isFav = existingFavorites.isNotEmpty() &&
+                            existingFavorites.contains(ch.name.lowercase())
+                        entities.add(
+                            ChannelEntity(
+                                playlistId = playlistId,
+                                name = ch.name,
+                                tvgId = ch.tvgId,
+                                tvgName = ch.tvgName,
+                                logoUrl = ch.logoUrl,
+                                rawGroupTitle = ch.rawGroupTitle,
+                                category = ch.category.name,
+                                maskedStreamUrl = UrlCredentialSanitizer.maskUrlForDisplay(ch.streamUrl),
+                                encryptedStreamUrl = cipher.encrypt(ch.streamUrl),
+                                encryptedHeaders = if (ch.headers.isEmpty()) "" else cipher.encrypt(encodeHeaders(ch.headers)),
+                                language = ch.language,
+                                country = ch.country,
+                                isFavorite = isFav,
+                                isFeatured = (hasLogo && isPriorityCategory) || sortOrder < 12,
+                                sortOrder = sortOrder
+                            )
+                        )
+                    }
+                    channelDao.insertChannelsBlocking(entities)
+                    processed += batch.size
+                    val now = System.currentTimeMillis()
+                    if (onProgress != null && (now - lastReportAt >= 200L || batch.size < M3uParser.DEFAULT_STREAM_BATCH_SIZE)) {
+                        lastReportAt = now
+                        onProgress("Importando canales: ${String.format(java.util.Locale.getDefault(), "%,d", processed)}...")
+                    }
+                }
+            }
+
+            if (summary.totalChannels <= 0) {
+                throw IllegalArgumentException(emptyErrorMessage)
+            }
+
+            resolvedEpg = explicitEpgUrl?.takeIf { it.isNotBlank() }
+                ?: existingPlaylist?.epgUrl
+                ?: summary.detectedEpgUrl
+            val now = System.currentTimeMillis()
+            val updated = (existingPlaylist ?: checkNotNull(newPlaylistEntity)).copy(
+                id = playlistId,
+                epgUrl = resolvedEpg,
+                channelCount = summary.totalChannels,
+                lastUpdatedMillis = now
+            )
+            playlistDao.updatePlaylistBlocking(updated)
+            finalEntity = updated
+        }
+
+        return checkNotNull(finalEntity) to resolvedEpg
     }
 
     private suspend fun downloadAndStoreEpg(
@@ -1171,38 +1355,6 @@ class IptvRepository(
     private fun derivePlaylistNameFromUrl(url: String): String {
         val segment = url.substringAfterLast('/').substringBefore('?')
         return segment.substringBeforeLast('.').ifBlank { "Lista IPTV" }
-    }
-
-    private fun ParsedM3uPlaylist.toChannelEntities(
-        playlistId: Long,
-        cipher: CredentialCipher
-    ): List<ChannelEntity> {
-        return channels.mapIndexed { index, ch ->
-            val hasLogo = ch.logoUrl.isNotBlank()
-            val isPriorityCategory = ch.category in listOf(
-                StreamCategory.NACIONALES,
-                StreamCategory.DEPORTES,
-                StreamCategory.NOTICIAS,
-                StreamCategory.PELICULAS
-            )
-            ChannelEntity(
-                playlistId = playlistId,
-                name = ch.name,
-                tvgId = ch.tvgId,
-                tvgName = ch.tvgName,
-                logoUrl = ch.logoUrl,
-                rawGroupTitle = ch.rawGroupTitle,
-                category = ch.category.name,
-                maskedStreamUrl = UrlCredentialSanitizer.maskUrlForDisplay(ch.streamUrl),
-                encryptedStreamUrl = cipher.encrypt(ch.streamUrl),
-                encryptedHeaders = cipher.encrypt(encodeHeaders(ch.headers)),
-                language = ch.language,
-                country = ch.country,
-                isFavorite = false,
-                isFeatured = (hasLogo && isPriorityCategory) || index < 12,
-                sortOrder = index
-            )
-        }
     }
 
     private fun PlaylistEntity.toDomain(): Playlist = Playlist(

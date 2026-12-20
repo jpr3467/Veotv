@@ -110,6 +110,7 @@ fun PlaylistsScreen(
         ) {
             Button(
                 onClick = { showImportDialog = true },
+                enabled = !uiState.importFeedback.isImporting,
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
@@ -145,7 +146,7 @@ fun PlaylistsScreen(
                         color = ElectricBlue
                     )
                     Text(
-                        text = "Procesando canales y metadatos M3U...",
+                        text = uiState.importFeedback.progressText ?: "Procesando canales y metadatos M3U...",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -193,6 +194,7 @@ fun PlaylistsScreen(
                     PlaylistCard(
                         playlist = playlist,
                         updatedText = dateFmt.format(Date(playlist.lastUpdatedMillis)),
+                        isImporting = uiState.importFeedback.isImporting,
                         onToggleActive = { active -> onToggleActive(playlist.id, active) },
                         onRefresh = { onRefreshPlaylist(playlist.id) },
                         onEdit = { editingPlaylist = playlist },
@@ -270,6 +272,7 @@ fun PlaylistsScreen(
 private fun PlaylistCard(
     playlist: Playlist,
     updatedText: String,
+    isImporting: Boolean,
     onToggleActive: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onEdit: () -> Unit,
@@ -365,11 +368,11 @@ private fun PlaylistCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                IconButton(onClick = onRefresh) {
+                IconButton(onClick = onRefresh, enabled = !isImporting) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
                         contentDescription = stringResource(R.string.action_refresh),
-                        tint = ElectricBlue,
+                        tint = if (isImporting) MaterialTheme.colorScheme.onSurfaceVariant else ElectricBlue,
                         modifier = Modifier.size(20.dp)
                     )
                 }

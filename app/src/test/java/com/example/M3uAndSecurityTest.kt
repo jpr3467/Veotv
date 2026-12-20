@@ -298,6 +298,63 @@ class M3uAndSecurityTest {
         assertTrue(com.example.player.VideoQualityPreset.AUTO_MAX.forceHighestBitrate)
         assertEquals(1920, com.example.player.VideoQualityPreset.FHD_1080P.maxWidth)
     }
+
+    @Test
+    fun `streams 100k channel m3u playlist in bounded batches`() {
+        val total = 100_000
+        val sb = StringBuilder(total * 110)
+        sb.append("#EXTM3U x-tvg-url=\"https://epg.example.com/big.xml\"\n")
+        for (i in 1..total) {
+            val group = if (i % 2 == 0) "Peliculas" else "Deportes"
+            sb.append("#EXTINF:-1 tvg-id=\"ch$i\" group-title=\"$group\",Canal $i\n")
+            sb.append("https://stream.example.com/live/ch$i.m3u8\n")
+        }
+        val inputBytes = sb.toString().toByteArray(Charsets.UTF_8)
+
+        var seen = 0
+        var maxBatch = 0
+        var batches = 0
+        var firstName = ""
+        var lastCategory = StreamCategory.OTROS
+        val summary = M3uParser.parseStreaming(
+            inputStream = java.io.ByteArrayInputStream(inputBytes),
+            sourceUrlHint = null,
+            fallbackTitle = "Big List",
+            batchSize = 2000
+        ) { batch ->
+            batches++
+            if (batches == 1 && batch.isNotEmpty()) {
+                firstName = batch.first().name
+            }
+            if (batch.isNotEmpty()) {
+                lastCategory = batch.last().category
+            }
+            if (batch.size > maxBatch) maxBatch = batch.size
+            seen += batch.size
+        }
+
+        assertEquals("https://epg.example.com/big.xml", summary.detectedEpgUrl)
+        assertFalse(summary.isDirectHlsStream)
+        assertEquals(total, summary.totalChannels)
+        assertEquals(total, seen)
+        assertEquals(50, batches)
+        assertEquals(2000, maxBatch)
+        assertEquals("Canal 1", firstName)
+        assertEquals(StreamCategory.PELICULAS, lastCategory)
+    }
+
+    @Test
+    fun `clamps tv pointer bounds and ramps speed smoothly`() {
+        assertEquals(10f, com.example.ui.components.TvPointerMath.clamp(-25f, 10f, 1000f), 0.001f)
+        assertEquals(1000f, com.example.ui.components.TvPointerMath.clamp(1500f, 10f, 1000f), 0.001f)
+        assertEquals(500f, com.example.ui.components.TvPointerMath.clamp(500f, 10f, 1000f), 0.001f)
+        assertEquals(10f, com.example.ui.components.TvPointerMath.clamp(50f, 10f, 5f), 0.001f)
+
+        val startSpeed = com.example.ui.components.TvPointerMath.speedDpPerSecond(0L)
+        val midSpeed = com.example.ui.components.TvPointerMath.speedDpPerSecond(210L)
+        val maxSpeed = com.example.ui.components.TvPointerMath.speedDpPerSecond(600L)
+        assertTrue(startSpeed < midSpeed)
+        assertTrue(midSpeed < maxSpeed)
+        assertEquals(830f, maxSpeed, 0.5f)
+    }
 }
-
-

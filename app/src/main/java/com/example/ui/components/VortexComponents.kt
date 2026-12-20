@@ -52,10 +52,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -86,15 +89,22 @@ fun Modifier.tvFocusOutline(shape: Shape): Modifier = composed {
     var isFocused by remember { mutableStateOf(false) }
     this
         .onFocusChanged { isFocused = it.isFocused }
-        .then(
+        .drawWithContent {
+            drawContent()
             if (isFocused) {
-                Modifier
-                    .border(width = 4.dp, color = ElectricBlue.copy(alpha = 0.78f), shape = shape)
-                    .border(width = 2.dp, color = Color.White, shape = shape)
-            } else {
-                Modifier
+                val outline = shape.createOutline(size, layoutDirection, this)
+                drawOutline(
+                    outline = outline,
+                    color = ElectricBlue.copy(alpha = 0.78f),
+                    style = Stroke(width = 4.dp.toPx())
+                )
+                drawOutline(
+                    outline = outline,
+                    color = Color.White,
+                    style = Stroke(width = 2.dp.toPx())
+                )
             }
-        )
+        }
 }
 
 @Composable
@@ -104,33 +114,41 @@ fun ChannelLogoBox(
     modifier: Modifier = Modifier,
     size: Dp = 56.dp
 ) {
-    val initials = channelName
-        .split(" ")
-        .filter { it.isNotBlank() }
-        .take(2)
-        .joinToString("") { it.first().uppercaseChar().toString() }
-        .ifBlank { "TV" }
+    val context = LocalContext.current
+    val initials = remember(channelName) {
+        channelName
+            .split(" ")
+            .filter { it.isNotBlank() }
+            .take(2)
+            .joinToString("") { it.first().uppercaseChar().toString() }
+            .ifBlank { "TV" }
+    }
+    val logoRequest = remember(context, logoUrl) {
+        if (logoUrl.isNotBlank()) {
+            ImageRequest.Builder(context)
+                .data(logoUrl)
+                .size(144)
+                .crossfade(false)
+                .build()
+        } else null
+    }
+    val boxShape = remember { RoundedCornerShape(14.dp) }
+    val bgBrush = remember {
+        Brush.linearGradient(listOf(HighlightNavy, MidnightNavy))
+    }
 
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(14.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(HighlightNavy, MidnightNavy)
-                )
-            )
-            .border(1.dp, NavyOutline, RoundedCornerShape(14.dp)),
+            .clip(boxShape)
+            .background(bgBrush)
+            .border(1.dp, NavyOutline, boxShape),
         contentAlignment = Alignment.Center
     ) {
         ChannelInitialFallback(initials = initials)
-        if (logoUrl.isNotBlank()) {
+        if (logoRequest != null) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(logoUrl)
-                    .size(160)
-                    .crossfade(false)
-                    .build(),
+                model = logoRequest,
                 contentDescription = stringResource(R.string.cd_channel_logo),
                 contentScale = ContentScale.Fit,
                 modifier = Modifier

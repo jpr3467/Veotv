@@ -55,32 +55,38 @@ import com.example.ui.theme.PrimeCyan
 
 @Composable
 fun VortexSplashOverlay(
+    isTvDevice: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var started by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { started = true }
 
     val logoScale by animateFloatAsState(
-        targetValue = if (started) 1f else 0.84f,
-        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        targetValue = if (started || isTvDevice) 1f else 0.86f,
+        animationSpec = tween(durationMillis = if (isTvDevice) 180 else 400, easing = FastOutSlowInEasing),
         label = "splash_logo_scale"
     )
     val logoAlpha by animateFloatAsState(
-        targetValue = if (started) 1f else 0f,
-        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+        targetValue = if (started || isTvDevice) 1f else 0f,
+        animationSpec = tween(durationMillis = if (isTvDevice) 160 else 300, easing = FastOutSlowInEasing),
         label = "splash_logo_alpha"
     )
 
-    val pulseTransition = rememberInfiniteTransition(label = "splash_pulse")
-    val glowAlpha by pulseTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 0.52f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 750, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "splash_glow_alpha"
-    )
+    val glowAlpha = if (isTvDevice) {
+        0.38f
+    } else {
+        val pulseTransition = rememberInfiniteTransition(label = "splash_pulse")
+        val animatedGlow by pulseTransition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 0.52f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 750, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "splash_glow_alpha"
+        )
+        animatedGlow
+    }
 
     Box(
         modifier = modifier

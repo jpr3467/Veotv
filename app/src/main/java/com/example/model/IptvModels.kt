@@ -86,8 +86,10 @@ object CategoryClassifier {
     private val vodSeriesMarkerRegex = Regex("""(?i)\b(s\d{1,2}\s*[-_.]?\s*e\d{1,3}|\d{1,2}x\d{1,3}|temporada|season|episod[io]o|cap[ií]tulo)\b""")
 
     fun classify(groupTitle: String, channelName: String, streamUrl: String = ""): StreamCategory {
-        val cleanUrl = streamUrl.substringBefore('|').trim()
-        val combinedMeta = "${groupTitle.lowercase()} ${channelName.lowercase()}"
+        val pipeIdx = streamUrl.indexOf('|')
+        val cleanUrl = if (pipeIdx >= 0) streamUrl.substring(0, pipeIdx).trim() else streamUrl.trim()
+        val groupLower = groupTitle.lowercase()
+        val nameLower = channelName.lowercase()
 
         if (cleanUrl.contains("/series/", ignoreCase = true)) {
             return StreamCategory.SERIES
@@ -95,19 +97,29 @@ object CategoryClassifier {
         if (cleanUrl.contains("/movie/", ignoreCase = true)) {
             return StreamCategory.PELICULAS
         }
-        if (vodVideoExtRegex.containsMatchIn(cleanUrl)) {
-            return if (vodSeriesMarkerRegex.containsMatchIn(combinedMeta) ||
-                seriesKeywords.any { combinedMeta.contains(it) }
-            ) {
-                StreamCategory.SERIES
-            } else {
-                StreamCategory.PELICULAS
-            }
+        val maybeVodExt = cleanUrl.contains(".mp4", ignoreCase = true) ||
+            cleanUrl.contains(".mkv", ignoreCase = true) ||
+            cleanUrl.contains(".avi", ignoreCase = true) ||
+            cleanUrl.contains(".mov", ignoreCase = true) ||
+            cleanUrl.contains(".webm", ignoreCase = true)
+        if (maybeVodExt && vodVideoExtRegex.containsMatchIn(cleanUrl)) {
+            val isSeries = vodSeriesMarkerRegex.containsMatchIn(groupLower) ||
+                vodSeriesMarkerRegex.containsMatchIn(nameLower) ||
+                containsAny(groupLower, seriesKeywords) ||
+                containsAny(nameLower, seriesKeywords)
+            return if (isSeries) StreamCategory.SERIES else StreamCategory.PELICULAS
         }
 
-        classifyText(groupTitle.lowercase())?.let { return it }
-        classifyText(channelName.lowercase())?.let { return it }
+        classifyText(groupLower)?.let { return it }
+        classifyText(nameLower)?.let { return it }
         return StreamCategory.OTROS
+    }
+
+    private fun containsAny(text: String, keywords: List<String>): Boolean {
+        for (i in keywords.indices) {
+            if (text.contains(keywords[i])) return true
+        }
+        return false
     }
 
     private fun classifyText(text: String): StreamCategory? {

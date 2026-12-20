@@ -69,6 +69,7 @@ enum class MoviesSeriesFilter(val label: String, val category: StreamCategory?) 
 
 data class ImportFeedbackState(
     val isImporting: Boolean = false,
+    val progressText: String? = null,
     val errorMessage: String? = null,
     val successMessage: String? = null
 )
@@ -1499,9 +1500,26 @@ class MainViewModel(
         password: String,
         userAgent: String
     ) {
+        if (_importFeedback.value.isImporting) return
         viewModelScope.launch {
-            _importFeedback.value = ImportFeedbackState(isImporting = true)
-            repository.importPlaylistFromUrl(name, url, epgUrl, username, password, userAgent)
+            _importFeedback.value = ImportFeedbackState(
+                isImporting = true,
+                progressText = "Conectando y descargando lista M3U..."
+            )
+            repository.importPlaylistFromUrl(
+                name = name,
+                url = url,
+                epgUrl = epgUrl,
+                username = username,
+                password = password,
+                userAgent = userAgent,
+                onProgress = { msg ->
+                    _importFeedback.value = ImportFeedbackState(
+                        isImporting = true,
+                        progressText = msg
+                    )
+                }
+            )
                 .onSuccess { playlist ->
                     repository.getPlaylistSyncInfo(playlist.id)?.let { info ->
                         cloudSync?.upsertPlaylist(
@@ -1530,9 +1548,24 @@ class MainViewModel(
     }
 
     fun importFromFile(name: String, uri: Uri, displayFileName: String, epgUrl: String?) {
+        if (_importFeedback.value.isImporting) return
         viewModelScope.launch {
-            _importFeedback.value = ImportFeedbackState(isImporting = true)
-            repository.importPlaylistFromUri(name, uri, displayFileName, epgUrl)
+            _importFeedback.value = ImportFeedbackState(
+                isImporting = true,
+                progressText = "Leyendo archivo $displayFileName..."
+            )
+            repository.importPlaylistFromUri(
+                name = name,
+                uri = uri,
+                displayFileName = displayFileName,
+                epgUrl = epgUrl,
+                onProgress = { msg ->
+                    _importFeedback.value = ImportFeedbackState(
+                        isImporting = true,
+                        progressText = msg
+                    )
+                }
+            )
                 .onSuccess { playlist ->
                     _importFeedback.value = ImportFeedbackState(
                         successMessage = "Archivo \"${playlist.name}\" importado (${playlist.channelCount} canales)."
@@ -1556,11 +1589,28 @@ class MainViewModel(
         newUserAgent: String?,
         clearCredentials: Boolean
     ) {
+        if (_importFeedback.value.isImporting) return
         viewModelScope.launch {
             val prevSync = repository.getPlaylistSyncInfo(playlistId)
-            _importFeedback.value = ImportFeedbackState(isImporting = true)
+            _importFeedback.value = ImportFeedbackState(
+                isImporting = true,
+                progressText = "Actualizando lista M3U..."
+            )
             repository.updatePlaylist(
-                playlistId, newName, newUrlOrPath, newEpgUrl, newUsername, newPassword, newUserAgent, clearCredentials
+                playlistId,
+                newName,
+                newUrlOrPath,
+                newEpgUrl,
+                newUsername,
+                newPassword,
+                newUserAgent,
+                clearCredentials,
+                onProgress = { msg ->
+                    _importFeedback.value = ImportFeedbackState(
+                        isImporting = true,
+                        progressText = msg
+                    )
+                }
             ).onSuccess { playlist ->
                 val updatedSync = repository.getPlaylistSyncInfo(playlist.id)
                 if (prevSync != null && updatedSync != null && !prevSync.sourceUrl.equals(updatedSync.sourceUrl, true)) {
@@ -1585,9 +1635,21 @@ class MainViewModel(
     }
 
     fun refreshPlaylist(playlistId: Long) {
+        if (_importFeedback.value.isImporting) return
         viewModelScope.launch {
-            _importFeedback.value = ImportFeedbackState(isImporting = true)
-            repository.refreshPlaylist(playlistId)
+            _importFeedback.value = ImportFeedbackState(
+                isImporting = true,
+                progressText = "Actualizando canales M3U..."
+            )
+            repository.refreshPlaylist(
+                playlistId = playlistId,
+                onProgress = { msg ->
+                    _importFeedback.value = ImportFeedbackState(
+                        isImporting = true,
+                        progressText = msg
+                    )
+                }
+            )
                 .onSuccess { count -> _importFeedback.value = ImportFeedbackState(successMessage = "Lista actualizada ($count canales).") }
                 .onFailure { err -> _importFeedback.value = ImportFeedbackState(errorMessage = err.message ?: "Error al actualizar la lista.") }
         }

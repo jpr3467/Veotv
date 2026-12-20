@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -56,6 +57,7 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -87,6 +89,7 @@ import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSiz
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -102,8 +105,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -126,7 +133,10 @@ import com.example.ui.AppDestination
 import com.example.ui.MainViewModel
 import com.example.ui.components.ChannelInfoBottomSheet
 import com.example.ui.components.MiniPlayerBar
+import com.example.ui.components.LocalTvMode
 import com.example.ui.components.PhoneAccountDialog
+import com.example.ui.components.TvPointerController
+import com.example.ui.components.TvPointerOverlay
 import com.example.ui.components.VortexSplashOverlay
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.EpgScreen
@@ -148,6 +158,7 @@ import com.example.ui.theme.HighlightNavy
 import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.NavyOutline
 import com.example.ui.theme.ObsidianBlack
+import com.example.ui.theme.PrimeCyan
 import com.example.ui.theme.VortexTVTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -156,40 +167,115 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var tvPointerController: TvPointerController? = null
+    @Volatile
+    private var isPlayerFullscreenActive: Boolean = false
+    @Volatile
+    private var isSplashShowing: Boolean = true
+    @Volatile
+    private var hasWindowFocusFlag: Boolean = true
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
         val isTvDevice = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val pointerController = TvPointerController(isTvDevice = isTvDevice)
+        tvPointerController = pointerController
+
         setContent {
-            VortexTVTheme {
-                val windowSizeClass = calculateWindowSizeClass(this)
-                val isWide = (windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact) || isTvDevice
-                var showSplash by rememberSaveable { mutableStateOf(true) }
-                LaunchedEffect(Unit) {
-                    if (showSplash) {
-                        delay(850L)
-                        showSplash = false
+            CompositionLocalProvider(LocalTvMode provides isTvDevice) {
+                VortexTVTheme {
+                    val windowSizeClass = calculateWindowSizeClass(this)
+                    val isWide = (windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact) || isTvDevice
+                    val density = LocalDensity.current.density
+                    var showSplash by rememberSaveable { mutableStateOf(true) }
+                    LaunchedEffect(Unit) {
+                        if (showSplash) {
+                            isSplashShowing = true
+                            delay(if (isTvDevice) 420L else 780L)
+                            showSplash = false
+                            isSplashShowing = false
+                        } else {
+                            isSplashShowing = false
+                        }
                     }
-                }
-                Box(modifier = Modifier.fillMaxSize()) {
-                    AppContent(isWideLayout = isWide)
-                    AnimatedVisibility(
-                        visible = showSplash,
-                        enter = fadeIn(animationSpec = tween(150)),
-                        exit = fadeOut(animationSpec = tween(260))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .onSizeChanged { sz ->
+                                pointerController.updateBounds(sz.width, sz.height, density)
+                            }
                     ) {
-                        VortexSplashOverlay()
+                        AppContent(
+                            isWideLayout = isWide,
+                            tvPointerController = pointerController,
+                            onPlayerFullscreenChanged = { fs ->
+                                isPlayerFullscreenActive = fs
+                                if (fs) pointerController.stopMovement()
+                            }
+                        )
+                        AnimatedVisibility(
+                            visible = showSplash,
+                            enter = fadeIn(animationSpec = tween(if (isTvDevice) 90 else 150)),
+                            exit = fadeOut(animationSpec = tween(if (isTvDevice) 160 else 260))
+                        ) {
+                            VortexSplashOverlay(isTvDevice = isTvDevice)
+                        }
+                        if (isTvDevice) {
+                            TvPointerOverlay(
+                                controller = pointerController,
+                                isHiddenTemporarily = showSplash || isPlayerFullscreenActive
+                            )
+                        }
                     }
                 }
             }
         }
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val controller = tvPointerController
+        if (controller != null && controller.isTvDevice) {
+            val isImeVisible = runCatching {
+                ViewCompat.getRootWindowInsets(window.decorView)
+                    ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            }.getOrDefault(false)
+            val bypass = isSplashShowing || isPlayerFullscreenActive || isImeVisible || !hasWindowFocusFlag
+            if (controller.onDispatchKeyEvent(event, window.decorView, bypass)) {
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        hasWindowFocusFlag = hasFocus
+        if (!hasFocus) {
+            tvPointerController?.stopMovement()
+        }
+    }
+
+    override fun onPause() {
+        tvPointerController?.stopMovement()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        tvPointerController?.release()
+        tvPointerController = null
+        super.onDestroy()
+    }
 }
 
 @Composable
-fun AppContent(isWideLayout: Boolean) {
+fun AppContent(
+    isWideLayout: Boolean,
+    tvPointerController: TvPointerController? = null,
+    onPlayerFullscreenChanged: (Boolean) -> Unit = {}
+) {
     val context = LocalContext.current
     val isFirebaseReady = remember(context) { FirebaseAvailability.isReady(context) }
     var currentUser by remember {
@@ -254,6 +340,8 @@ fun AppContent(isWideLayout: Boolean) {
                 userEmail = user?.email.orEmpty(),
                 userDisplayName = user?.displayName.orEmpty(),
                 onRequestGoogleSignIn = { isLocalMode = false },
+                tvPointerController = tvPointerController,
+                onPlayerFullscreenChanged = onPlayerFullscreenChanged,
                 viewModel = viewModel
             )
         }
@@ -275,6 +363,8 @@ fun VortexTvApp(
     userEmail: String,
     userDisplayName: String,
     onRequestGoogleSignIn: () -> Unit,
+    tvPointerController: TvPointerController? = null,
+    onPlayerFullscreenChanged: (Boolean) -> Unit = {},
     viewModel: MainViewModel
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -425,6 +515,9 @@ fun VortexTvApp(
 
     val isPlayerFullscreen = currentRoute == AppDestination.PLAYER.route && playerState.isFullscreen
     val isImmersiveRoute = currentRoute == AppDestination.PLAYER.route || currentRoute == AppDestination.VOD_DETAIL.route
+    LaunchedEffect(isPlayerFullscreen) {
+        onPlayerFullscreenChanged(isPlayerFullscreen)
+    }
     val currentTitle = AppDestination.entries.firstOrNull { it.route == currentRoute }?.label ?: "VortexTV"
     val moviesSeriesTotal = maxOf(
         uiState.vodMoviesCount + uiState.vodSeriesCount,
@@ -962,6 +1055,37 @@ fun VortexTvApp(
                                 )
                             }
                             Spacer(modifier = Modifier.weight(1f, fill = true))
+                            if (isTvDevice && tvPointerController != null) {
+                                val pointerOn = tvPointerController.isEnabled
+                                NavigationRailItem(
+                                    selected = pointerOn,
+                                    onClick = { tvPointerController.toggleEnabled() },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.TouchApp,
+                                            contentDescription = "Puntero TV",
+                                            tint = if (pointerOn) PrimeCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "Puntero",
+                                            maxLines = 1,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (pointerOn) PrimeCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
+                                    colors = NavigationRailItemDefaults.colors(
+                                        selectedIconColor = PrimeCyan,
+                                        selectedTextColor = PrimeCyan,
+                                        indicatorColor = PrimeCyan.copy(alpha = 0.22f),
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    modifier = Modifier.testTag("rail_nav_tv_pointer")
+                                )
+                            }
                             if (!isSignedIn) {
                                 NavigationRailItem(
                                     selected = false,

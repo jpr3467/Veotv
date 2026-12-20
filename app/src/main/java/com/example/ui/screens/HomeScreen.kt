@@ -81,6 +81,7 @@ import com.example.ui.components.ChannelGridCard
 import com.example.ui.components.ChannelLogoBox
 import com.example.ui.components.ContinueWatchingVodCard
 import com.example.ui.components.LivePillBadge
+import com.example.ui.components.LocalTvMode
 import com.example.ui.components.formatVodTimeMs
 import com.example.ui.components.tvFocusOutline
 import com.example.ui.theme.CrimsonRed
@@ -131,10 +132,18 @@ fun HomeScreen(
         (uiState.categoryCounts[StreamCategory.PELICULAS] ?: 0) +
             (uiState.categoryCounts[StreamCategory.SERIES] ?: 0)
     )
+    val addonSeriesCount = remember(uiState.addonCatalogItems) {
+        uiState.addonCatalogItems.count { it.type == "series" }
+    }
+    val addonMoviesCount = remember(uiState.addonCatalogItems, addonSeriesCount) {
+        uiState.addonCatalogItems.size - addonSeriesCount
+    }
     val heroVodProgress = uiState.vodWatchHistory.firstOrNull()
-    val heroAddonItem = uiState.addonCatalogItems.firstOrNull {
-        it.backgroundUrl.isNotBlank() || it.posterUrl.isNotBlank()
-    } ?: uiState.addonCatalogItems.firstOrNull()
+    val heroAddonItem = remember(uiState.addonCatalogItems) {
+        uiState.addonCatalogItems.firstOrNull {
+            it.backgroundUrl.isNotBlank() || it.posterUrl.isNotBlank()
+        } ?: uiState.addonCatalogItems.firstOrNull()
+    }
 
     val studioHubs = remember {
         listOf(
@@ -237,7 +246,11 @@ fun HomeScreen(
                     contentType = { "studio_hub" }
                 ) { hub ->
                     val countLabel = when {
-                        hub.openCatalog -> if (hub.id == "movies") "${uiState.vodMoviesCount + uiState.addonCatalogItems.count { it.type != "series" }} títulos" else "${uiState.vodSeriesCount + uiState.addonCatalogItems.count { it.type == "series" }} títulos"
+                        hub.openCatalog -> if (hub.id == "movies") {
+                            "${uiState.vodMoviesCount + addonMoviesCount} títulos"
+                        } else {
+                            "${uiState.vodSeriesCount + addonSeriesCount} títulos"
+                        }
                         hub.targetCategory != null -> {
                             val c = uiState.categoryCounts[hub.targetCategory] ?: 0
                             if (c > 0) "$c canales" else hub.subtitle
@@ -515,25 +528,51 @@ private fun CinemaBlendHeroBanner(
     onImportPlaylist: () -> Unit,
     onImportLocalFile: () -> Unit
 ) {
+    val isTvMode = LocalTvMode.current
+    val context = LocalContext.current
     val backdropUrl = when {
         heroVodProgress != null -> heroVodProgress.backgroundUrl.ifBlank { heroVodProgress.posterUrl }
         heroAddonItem != null -> heroAddonItem.backgroundUrl.ifBlank { heroAddonItem.posterUrl }
         else -> ""
     }
+    val heroRequest = remember(context, backdropUrl, isTvMode) {
+        if (backdropUrl.isNotBlank()) {
+            ImageRequest.Builder(context)
+                .data(backdropUrl)
+                .size(if (isTvMode) 720 else 1080, if (isTvMode) 405 else 608)
+                .crossfade(false)
+                .build()
+        } else null
+    }
+    val horizontalVignette = remember {
+        Brush.horizontalGradient(
+            colors = listOf(
+                ObsidianBlack.copy(alpha = 0.96f),
+                ObsidianBlack.copy(alpha = 0.65f),
+                Color.Transparent
+            )
+        )
+    }
+    val verticalVignette = remember {
+        Brush.verticalGradient(
+            colors = listOf(
+                ObsidianBlack.copy(alpha = 0.30f),
+                Color.Transparent,
+                ObsidianBlack.copy(alpha = 0.72f),
+                ObsidianBlack
+            )
+        )
+    }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(276.dp)
+            .height(if (isTvMode) 256.dp else 276.dp)
             .background(MidnightNavy)
     ) {
-        if (backdropUrl.isNotBlank()) {
+        if (heroRequest != null) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(backdropUrl)
-                    .size(1080, 608)
-                    .crossfade(false)
-                    .build(),
+                model = heroRequest,
                 contentDescription = "Destacado VortexTV",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -547,33 +586,16 @@ private fun CinemaBlendHeroBanner(
             )
         }
 
-        // Layered Netflix/Disney+ edge-to-edge vignettes (zero blur, 60fps on TV)
+        // Cached edge-to-edge vignettes (zero allocations, zero blur, 60fps on TV)
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.horizontalGradient(
-                        colors = listOf(
-                            ObsidianBlack.copy(alpha = 0.96f),
-                            ObsidianBlack.copy(alpha = 0.65f),
-                            Color.Transparent
-                        )
-                    )
-                )
+                .background(horizontalVignette)
         )
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            ObsidianBlack.copy(alpha = 0.30f),
-                            Color.Transparent,
-                            ObsidianBlack.copy(alpha = 0.72f),
-                            ObsidianBlack
-                        )
-                    )
-                )
+                .background(verticalVignette)
         )
 
         Column(
@@ -875,10 +897,13 @@ private fun DisneyStyleHubTile(
         color = ElevatedNavy,
         border = BorderStroke(1.dp, hub.accentColor.copy(alpha = 0.42f))
     ) {
+        val hubBrush = remember(hub.startColor, hub.endColor) {
+            Brush.linearGradient(listOf(hub.startColor, hub.endColor))
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Brush.linearGradient(listOf(hub.startColor, hub.endColor)))
+                .background(hubBrush)
                 .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Icon(
@@ -952,13 +977,19 @@ private fun NetflixTop10PosterCard(
                 tint = ElectricBlue.copy(alpha = 0.45f),
                 modifier = Modifier.size(28.dp)
             )
-            if (media.posterUrl.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
+            val context = LocalContext.current
+            val posterRequest = remember(context, media.posterUrl) {
+                if (media.posterUrl.isNotBlank()) {
+                    ImageRequest.Builder(context)
                         .data(media.posterUrl)
-                        .size(240, 360)
+                        .size(220, 330)
                         .crossfade(false)
-                        .build(),
+                        .build()
+                } else null
+            }
+            if (posterRequest != null) {
+                AsyncImage(
+                    model = posterRequest,
                     contentDescription = media.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -1119,13 +1150,19 @@ private fun StremioHomePosterCard(
                 tint = ElectricBlue.copy(alpha = 0.45f),
                 modifier = Modifier.size(30.dp)
             )
-            if (media.posterUrl.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
+            val context = LocalContext.current
+            val posterRequest = remember(context, media.posterUrl) {
+                if (media.posterUrl.isNotBlank()) {
+                    ImageRequest.Builder(context)
                         .data(media.posterUrl)
-                        .size(260, 390)
+                        .size(240, 360)
                         .crossfade(false)
-                        .build(),
+                        .build()
+                } else null
+            }
+            if (posterRequest != null) {
+                AsyncImage(
+                    model = posterRequest,
                     contentDescription = media.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
