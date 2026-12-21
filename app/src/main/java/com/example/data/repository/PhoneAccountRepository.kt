@@ -269,10 +269,23 @@ class PhoneAccountRepository(
     suspend fun importPhoneBackup(
         envelopeJson: String,
         countryCode: String,
-        rawPhone: String
+        rawPhone: String,
+        trustEnvelopePhone: Boolean = false
     ): Result<Pair<PhoneAccountProfile, VaultRestoreSummary>> = withContext(Dispatchers.IO) {
         runCatching {
-            val phoneE164 = PortableAccountCrypto.normalizePhoneNumber(countryCode, rawPhone)
+            val envelopePhone = PortableAccountCrypto.extractPhoneFromEnvelope(envelopeJson)
+            val typedPhone = if (rawPhone.isNotBlank()) {
+                PortableAccountCrypto.normalizePhoneNumber(countryCode, rawPhone)
+            } else {
+                ""
+            }
+            val phoneE164 = when {
+                trustEnvelopePhone && PortableAccountCrypto.isValidPhoneE164(envelopePhone) -> envelopePhone
+                typedPhone.isNotBlank() &&
+                    PortableAccountCrypto.isValidPhoneE164(envelopePhone) &&
+                    PortableAccountCrypto.matchesSameLocalNumber(typedPhone, envelopePhone) -> envelopePhone
+                else -> typedPhone
+            }
             require(PortableAccountCrypto.isValidPhoneE164(phoneE164)) {
                 "Ingresa un número de celular válido."
             }

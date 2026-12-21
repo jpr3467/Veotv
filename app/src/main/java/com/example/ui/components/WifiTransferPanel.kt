@@ -208,14 +208,13 @@ fun WifiReceiveFromPhoneSection(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "Recibir listas y addons del celular",
-                style = MaterialTheme.typography.titleSmall,
-                color = Color.White,
-                fontWeight = FontWeight.Bold
+                text = "Recibir listas, addons y tu cuenta del celular (solo IP + código, sin volver a escribir tu número).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             OutlinedTextField(
                 value = hostInput,
-                onValueChange = { hostInput = it.trim().take(24) },
+                onValueChange = { hostInput = it.filterNot(Char::isWhitespace).take(36) },
                 label = { Text("Dirección del celular") },
                 placeholder = { Text("192.168.1.25:8765") },
                 singleLine = true,
@@ -266,10 +265,6 @@ fun WifiReceiveFromPhoneSection(
                 }
                 Button(
                     onClick = {
-                        if (phoneInput.isBlank()) {
-                            errorMsg = "Escribe primero tu número de celular arriba."
-                            return@Button
-                        }
                         errorMsg = null
                         isReceiving = true
                         scope.launch {

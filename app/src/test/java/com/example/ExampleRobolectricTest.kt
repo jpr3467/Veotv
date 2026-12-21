@@ -236,6 +236,16 @@ class ExampleRobolectricTest {
             failedV1Envelope = true
         }
         assertTrue("Legacy v1 envelope must be rejected by phone-only import", failedV1Envelope)
+
+        // Duplicate country code without '+' must NOT produce +5757...
+        assertEquals(
+            "+573101234567",
+            PortableAccountCrypto.normalizePhoneNumber("+57", "573101234567")
+        )
+        assertTrue(PortableAccountCrypto.matchesSameLocalNumber("+573101234567", "+523101234567"))
+        assertTrue(PortableAccountCrypto.matchesSameLocalNumber("+57573101234567", "+573101234567"))
+        assertFalse(PortableAccountCrypto.matchesSameLocalNumber("+573101234567", "+573009998877"))
+        assertEquals(phone, PortableAccountCrypto.extractPhoneFromEnvelope(v2Envelope))
     }
 
     @Test
@@ -312,6 +322,19 @@ class ExampleRobolectricTest {
                 "Error message should mention 7 screens limit",
                 eighthResult.exceptionOrNull()?.message?.contains("7") == true
             )
+
+            // Importing with a different country code chip for the same local 10 digits must succeed.
+            val crossCountryImport = accountRepo.importPhoneBackup(sevenEnvelope, "+52", "310 123 4567").getOrThrow().first
+            assertEquals("+573101234567", crossCountryImport.phoneE164)
+
+            // Wi-Fi pairing path trusts the envelope phone even when TV phone field is blank.
+            val wifiAutoImport = accountRepo.importPhoneBackup(
+                envelopeJson = sevenEnvelope,
+                countryCode = "+57",
+                rawPhone = "",
+                trustEnvelopePhone = true
+            ).getOrThrow().first
+            assertEquals("+573101234567", wifiAutoImport.phoneE164)
         } finally {
             db.close()
         }

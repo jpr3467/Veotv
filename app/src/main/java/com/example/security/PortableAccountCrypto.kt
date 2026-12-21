@@ -28,6 +28,13 @@ object PortableAccountCrypto {
         val ccDigits = countryCodeInput.filter { it.isDigit() }
         val localDigits = raw.filter { it.isDigit() }.trimStart('0')
         if (localDigits.isBlank()) return ""
+        // Prevent double country code (e.g. selecting CO +57 and typing "573101234567").
+        if (ccDigits.isNotEmpty() &&
+            localDigits.startsWith(ccDigits) &&
+            localDigits.length >= ccDigits.length + 9
+        ) {
+            return "+$localDigits"
+        }
         return if (ccDigits.isNotEmpty()) "+$ccDigits$localDigits" else "+$localDigits"
     }
 
@@ -35,6 +42,29 @@ object PortableAccountCrypto {
         if (!phoneE164.startsWith("+")) return false
         val digits = phoneE164.drop(1)
         return digits.length in 7..15 && digits.all { it.isDigit() }
+    }
+
+    fun extractPhoneFromEnvelope(envelopeJson: String): String {
+        return runCatching {
+            JSONObject(envelopeJson.trim()).optString("phone").trim()
+        }.getOrDefault("")
+    }
+
+    /**
+     * Checks whether two normalized numbers represent the same subscriber number even if
+     * the country code chip differed on the TV (e.g. "+573101234567" vs "+523101234567"
+     * or duplicated "+57573101234567").
+     */
+    fun matchesSameLocalNumber(phoneA: String, phoneB: String): Boolean {
+        val digitsA = phoneA.filter { it.isDigit() }
+        val digitsB = phoneB.filter { it.isDigit() }
+        if (digitsA.isEmpty() || digitsB.isEmpty()) return false
+        if (digitsA == digitsB) return true
+        return if (digitsA.length >= 10 && digitsB.length >= 10) {
+            digitsA.takeLast(10) == digitsB.takeLast(10)
+        } else {
+            false
+        }
     }
 
     fun encryptPortableEnvelopeForPhone(plainJson: String, phoneE164: String): String {
@@ -56,9 +86,11 @@ object PortableAccountCrypto {
 
     fun decryptPortableEnvelopeForPhone(envelopeJson: String, phoneE164: String): String {
         val obj = JSONObject(envelopeJson.trim())
-        val storedPhone = obj.optString("phone")
+        val storedPhone = obj.optString("phone").trim()
         if (storedPhone.isNotBlank() && storedPhone != phoneE164) {
-            throw IllegalArgumentException("Este respaldo pertenece al número $storedPhone.")
+            throw IllegalArgumentException(
+                "Este respaldo pertenece al número $storedPhone. Escribe ese mismo número o usa «Recibir desde celular (Wi-Fi)»."
+            )
         }
         val version = obj.optInt("v", 1)
         if (version < 2) {

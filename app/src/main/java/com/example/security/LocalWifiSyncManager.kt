@@ -241,7 +241,7 @@ object LocalWifiSyncClient {
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 8_000
-                    readTimeout = 10_000
+                    readTimeout = 20_000
                     instanceFollowRedirects = false
                 }
                 try {
@@ -268,6 +268,10 @@ object LocalWifiSyncClient {
                         403 -> throw IllegalArgumentException("Código incorrecto. Verifica los 4 dígitos en tu celular.")
                         else -> throw IllegalStateException("El celular no pudo enviar el respaldo (HTTP $status).")
                     }
+                } catch (err: java.net.SocketTimeoutException) {
+                    throw IllegalStateException("No se pudo conectar al celular. Verifica que ambos estén en el mismo Wi-Fi y la ventana siga abierta.", err)
+                } catch (err: java.net.ConnectException) {
+                    throw IllegalStateException("Conexión rechazada. Verifica la IP, el código y que el celular siga enviando por Wi-Fi.", err)
                 } finally {
                     conn.disconnect()
                 }

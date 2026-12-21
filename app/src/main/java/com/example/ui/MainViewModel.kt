@@ -1797,9 +1797,15 @@ class MainViewModel(
     suspend fun importPhoneBackupEnvelope(
         envelopeJson: String,
         countryCode: String,
-        rawPhone: String
+        rawPhone: String,
+        trustEnvelopePhone: Boolean = false
     ): Result<Pair<PhoneAccountProfile, Int>> {
-        val res = phoneAccountRepo.importPhoneBackup(envelopeJson, countryCode, rawPhone)
+        val res = phoneAccountRepo.importPhoneBackup(
+            envelopeJson = envelopeJson,
+            countryCode = countryCode,
+            rawPhone = rawPhone,
+            trustEnvelopePhone = trustEnvelopePhone
+        )
         res.onSuccess { (profile, summary) ->
             if (summary.restoredCount > 0) {
                 refreshAddonCatalogs(resetSkip = true)
@@ -1825,7 +1831,8 @@ class MainViewModel(
         return importPhoneBackupEnvelope(
             envelopeJson = envelopeJson,
             countryCode = countryCode,
-            rawPhone = rawPhone
+            rawPhone = rawPhone,
+            trustEnvelopePhone = true
         ).map { Unit }
     }
 
